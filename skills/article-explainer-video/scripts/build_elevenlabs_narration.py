@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+"""
+Continuous ElevenLabs v4 Narration + Exact Character-Level Timeline Builder.
+
+Takes a structured JSON script (chapters -> beats -> utterances -> short subtitle chunks),
+synthesizes continuous chapter-level audio blocks via `elevenlabs text-to-speech
+convert_with_timestamps` with `--previous-text` cross-chapter tone stitching and MD5 disk caching,
+aligns every beat and subtitle strictly inside its own utterance slice (zero cross-beat drift),
+masters vocal + sidechain-ducked ambient BGM to -14.0 LUFS / <= -1.1 dBTP, and emits a typed
+Remotion `timelineData.ts`.
+
+Requirements:
+  - Python 3.10+ (stdlib only)
+  - `elevenlabs` CLI authenticated (`elevenlabs auth status`)
+  - `ffmpeg` and `ffprobe` on PATH
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import difflib
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+def run(cmd: list[str]) -> str:
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        print("CMD FAILED:", " ".join(cmd[:8]), file=sys.stderr)
+        print(res.stderr[-1200:], file=sys.stderr)
+        raise RuntimeError(f"Command failed: {cmd[0]}")
+    return res.stdout
+
+
+def probe_duration(path: Path) -> float:
+    out = run([
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(path),
+    ])
+    return float(out.strip())
+
+
+def clean_match(s: str) -> str:
+    """Keep CJK characters, ASCII letters, and digits for robust alignment matching."""
+    return "".join(re.findall(r"[a-zA-Z0-9\u4e00-\u9fff]", s)).lower()
+
+
+def prep_tts_text(s: str) -> str:
+    """Normalize punctuation for natural prosody in ElevenLabs."""
+    return s.replace("——", "，").replace("「", "").replace("」", "").strip()
+
+
+def make_silence(path: Path, dur_sec: float) -> None:
+    run([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+        "-t", f"{dur_sec:.4f}",
+        "-c:a", "pcm_s16le", str(path),
+    ])
+
+
+def make_page_turn_sfx(path: Path) -> None:
+    """Synthesize a crisp, subtle editorial paper page-turn whoosh (~0.42s, 48kHz stereo)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    run([
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "anoisesrc=color=pink:amplitude=0.45:d=0.42:r=48000",
+        "-af", (
+            "bandpass=f=1850:width_type=q:w=1.1,"
+            "highpass=f=450,lowpass=f=5200,"
+            "afade=t=in:st=0:d=0.07:curve=qsin,"
+            "afade=t=out:st=0.14:d=0.28:curve=exp,"
+            "volume=-7dB,pan=stereo|c0=c0|c1=c0"
+        ),
+        "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(path),
+    ])
+
+
+def synth_block(
+    *,
+    cache_dir: Path,
+    block_id: str,
+    text: str,
+    prev_text: str | None,
+    voice_id: str,
+    model_id: str,
+    language_code: str,
+    speed: float,
+    stability: float,
+    similarity: float,
+) -> tuple[Path, dict]:
+    """Call `elevenlabs text-to-speech convert_with_timestamps` with content-hashed caching."""
+    sig = f"{model_id}|{voice_id}|{language_code}|{speed}|{stability}|{similarity}|{text}"
+    h = hashlib.md5(sig.encode()).hexdigest()[:12]
+    json_path = cache_dir / f"{block_id}_{h}.json"
+    mp3_path = cache_dir / f"{block_id}_{h}.mp3"
+    wav_path = cache_dir / f"{block_id}_{h}.wav"
+
+    if not json_path.exists():
+        cmd = [
+            "elevenlabs", "text-to-speech", "convert_with_timestamps",
+            "--voice-id", voice_id,
+            "--model-id", model_id,
+            "--language-code", language_code,
+            "--output-format", "mp3_44100_128",
+            "--voice-settings.speed", str(speed),
+            "--voice-settings.stability", str(stability),
+            "--voice-settings.similarity-boost", str(similarity),
+            "--text", text,
+        ]
+        if prev_text:
+            cmd += ["--previous-text", prev_text[-220:]]
+        print(f"  [API]   Generating {block_id} ({len(text)} chars)...")
+        data = json.loads(run(cmd))
+        if "audio_base64" not in data:
+            raise RuntimeError(f"Unexpected ElevenLabs response for {block_id}: {list(data.keys())}")
+        mp3_path.write_bytes(base64.b64decode(data["audio_base64"]))
+        meta = {
+            "alignment": data.get("alignment") or data.get("normalized_alignment") or {},
+            "normalized_alignment": data.get("normalized_alignment") or {},
+            "text": text,
+        }
+        json_path.write_text(json.dumps(meta, ensure_ascii=False))
+    else:
+        print(f"  [CACHE] Reusing {block_id} ({len(text)} chars)")
+        meta = json.loads(json_path.read_text())
+
+    if not wav_path.exists():
+        # Convert to 48kHz stereo PCM without altering leading timestamps; gently trim dead tail silence.
+        run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(mp3_path),
+            "-af", "areverse,silenceremove=start_periods=1:start_silence=0.06:start_threshold=-50dB,areverse",
+            "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+            str(wav_path),
+        ])
+
+    return wav_path, meta
+
+
+def map_utterance_slices(
+    full_text: str,
+    utt_offsets: list[tuple[dict, dict, int, int]],
+    al_chars: list[str],
+) -> list[tuple[int, int]]:
+    """
+    Map each utterance's [c0, c1) offset in full_text onto [a0, a1) in ElevenLabs alignment.
+    Fast 1-to-1 path when strings match identically; SequenceMatcher fallback if normalized.
+    """
+    al_str = "".join(al_chars)
+    if al_str == full_text:
+        return [(c0, c1) for _, _, c0, c1 in utt_offsets]
+
+    sm = difflib.SequenceMatcher(None, full_text, al_str, autojunk=False)
+    blocks = sm.get_matching_blocks()[:-1]
+
+    def map_idx(pos: int) -> int:
+        if pos <= 0:
+            return 0
+        if pos >= len(full_text):
+            return len(al_str)
+        for a, b, size in blocks:
+            if a <= pos <= a + size:
+                return b + (pos - a)
+        pa, pb, na, nb = 0, 0, len(full_text), len(al_str)
+        for a, b, size in blocks:
+            if a + size <= pos:
+                pa, pb = a + size, b + size
+            elif a >= pos:
+                na, nb = a, b
+                break
+        frac = (pos - pa) / max(1, na - pa)
+        return int(round(pb + frac * (nb - pb)))
+
+    mapped = []
+    for _, _, c0, c1 in utt_offsets:
+        a0 = max(0, min(len(al_str) - 1, map_idx(c0)))
+        a1 = max(a0 + 1, min(len(al_str), map_idx(c1)))
+        mapped.append((a0, a1))
+    return mapped
+
+
+def align_utterance_chunks(
+    chunks: list[str],
+    u_chars: list[str],
+    u_starts: list[float],
+    u_ends: list[float],
+    wav_dur: float,
+) -> list[tuple[float, float]]:
+    """
+    Align subtitle chunks strictly inside a SINGLE utterance's ElevenLabs character slice.
+    Guarantees zero cross-utterance/cross-beat drift and strict monotonicity.
+    """
+    clean_tl: list[tuple[str, float, float]] = []
+    for ch, s, e in zip(u_chars, u_starts, u_ends):
+        c = clean_match(ch)
+        if c:
+            clean_tl.append((c, min(float(s), wav_dur), min(float(e), wav_dur)))
+
+    if not clean_tl:
+        s0 = min(float(u_starts[0]), wav_dur) if u_starts else 0.0
+        e0 = min(float(u_ends[-1]), wav_dur) if u_ends else s0 + 0.5
+        return [(s0, max(s0 + 0.25, e0)) for _ in chunks]
+
+    u_start = clean_tl[0][1]
+    u_end = max(u_start + 0.25, clean_tl[-1][2])
+
+    if len(chunks) == 1:
+        return [(u_start, u_end)]
+
+    n = len(clean_tl)
+    utt_clean = "".join(c for c, _, _ in clean_tl)
+    chunk_cleans = [clean_match(c) for c in chunks]
+    joined_chunks = "".join(chunk_cleans)
+
+    sm = difflib.SequenceMatcher(None, joined_chunks, utt_clean, autojunk=False)
+    blocks = sm.get_matching_blocks()[:-1]
+
+    def map_pos(j_pos: int) -> float:
+        if j_pos <= 0:
+            return 0.0
+        if j_pos >= len(joined_chunks):
+            return float(n)
+        for a, b, size in blocks:
+            if a <= j_pos <= a + size:
+                return float(b + (j_pos - a))
+        pa, pb, na, nb = 0, 0, len(joined_chunks), n
+        for a, b, size in blocks:
+            if a + size <= j_pos:
+                pa, pb = a + size, b + size
+            elif a >= j_pos:
+                na, nb = a, b
+                break
+        frac = (j_pos - pa) / max(1, na - pa)
+        return pb + frac * (nb - pb)
+
+    boundaries = [0]
+    acc = 0
+    for ci, cc in enumerate(chunk_cleans[:-1]):
+        acc += len(cc)
+        mapped = int(round(map_pos(acc)))
+        remaining = len(chunk_cleans) - 1 - ci
+        mapped = max(boundaries[-1] + 1, min(n - remaining, mapped))
+        boundaries.append(mapped)
+    boundaries.append(n)
+
+    spans: list[tuple[float, float]] = []
+    for ci in range(len(chunks)):
+        i0 = boundaries[ci]
+        i1 = max(i0, boundaries[ci + 1] - 1)
+        cs = clean_tl[i0][1]
+        ce = clean_tl[i1][2]
+        if spans and cs < spans[-1][1]:
+            cs = spans[-1][1]
+        if ce < cs + 0.25:
+            ce = min(u_end, cs + 0.25)
+        spans.append((cs, ce))
+
+    if spans:
+        spans[-1] = (spans[-1][0], max(spans[-1][1], u_end))
+    return spans
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="Build ElevenLabs v4 continuous narration & Remotion timelineData.ts")
+    p.add_argument("--script", required=True, type=Path, help="Path to script.json")
+    p.add_argument("--out-audio-dir", required=True, type=Path, help="Output folder for voice & ducked BGM WAVs")
+    p.add_argument("--out-ts", required=True, type=Path, help="Output path for timelineData.ts")
+    p.add_argument("--cache-dir", default=Path(".cache/elevenlabs_narration"), type=Path)
+    p.add_argument("--out-sfx", type=Path, default=None, help="Optional path to generate sfx-page-turn.wav if missing")
+    p.add_argument("--voice-id", default="hkfHEbBvdQFNX4uWHqRF", help="ElevenLabs voice ID (default: Stacy)")
+    p.add_argument("--model-id", default="eleven_v4", help="ElevenLabs model ID (default: eleven_v4)")
+    p.add_argument("--language-code", default="zh", help="ISO language code (zh, en, ja, ...)")
+    p.add_argument("--speed", type=float, default=1.05)
+    p.add_argument("--stability", type=float, default=0.45)
+    p.add_argument("--similarity", type=float, default=0.78)
+    p.add_argument("--fps", type=int, default=None, help="Override FPS from script.json (default 30)")
+    p.add_argument("--voice-filename", default="explainer-voice.wav")
+    p.add_argument("--bgm-filename", default="explainer-bgm-ducked.wav")
+    p.add_argument("--timeline-only", action="store_true", help="Skip audio DSP; rebuild timelineData.ts from cache")
+    p.add_argument("--dry-run", action="store_true", help="Print character count & block plan without calling API")
+    return p.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    spec = json.loads(args.script.read_text(encoding="utf-8"))
+    chapters_spec = spec["chapters"]
+    fps = args.fps or int(spec.get("fps", 30))
+
+    # Split into continuous blocks: separate coldOpen beats from split-screen beats in ch1
+    blocks = []
+    for idx, ch in enumerate(chapters_spec):
+        cold_beats = [b for b in ch["beats"] if b.get("coldOpen")]
+        main_beats = [b for b in ch["beats"] if not b.get("coldOpen")]
+        is_last = idx == len(chapters_spec) - 1
+        if cold_beats and main_beats:
+            blocks.append({"blockId": f"{ch['id']}_cold", "chapter": ch, "beats": cold_beats, "pauseAfter": 0.72})
+            blocks.append({"blockId": f"{ch['id']}_split", "chapter": ch, "beats": main_beats, "pauseAfter": 1.35 if is_last else 0.90})
+        else:
+            blocks.append({"blockId": ch["id"], "chapter": ch, "beats": ch["beats"], "pauseAfter": 1.35 if is_last else 0.90})
+
+    total_chars = 0
+    for blk in blocks:
+        parts: list[str] = []
+        utt_offsets: list[tuple[dict, dict, int, int]] = []
+        pos = 0
+        for bi, b in enumerate(blk["beats"]):
+            if bi > 0:
+                parts.append("\n\n")
+                pos += 2
+            for ui, u in enumerate(b["utterances"]):
+                if ui > 0:
+                    parts.append(" ")
+                    pos += 1
+                u_str = prep_tts_text(u["text"])
+                parts.append(u_str)
+                utt_offsets.append((b, u, pos, pos + len(u_str)))
+                pos += len(u_str)
+        blk["fullText"] = "".join(parts)
+        blk["uttOffsets"] = utt_offsets
+        total_chars += len(blk["fullText"])
+
+    print(f"Narration Plan: {len(blocks)} continuous blocks, {total_chars} chars total.")
+    print(f"Model: {args.model_id} | Voice: {args.voice_id} | Lang: {args.language_code} | Speed: {args.speed}")
+    for blk in blocks:
+        print(f"  - {blk['blockId']:12s}: {len(blk['fullText']):4d} chars ({len(blk['beats'])} beats)")
+
+    if args.dry_run:
+        print("\n[DRY RUN] No API calls executed. Check quota via `elevenlabs user get`.")
+        return
+
+    args.cache_dir.mkdir(parents=True, exist_ok=True)
+    args.out_audio_dir.mkdir(parents=True, exist_ok=True)
+    args.out_ts.parent.mkdir(parents=True, exist_ok=True)
+
+    if args.out_sfx and not args.out_sfx.exists():
+        make_page_turn_sfx(args.out_sfx)
+        print(f"  [SFX]   Generated {args.out_sfx}")
+
+    prev_text: str | None = None
+    for blk in blocks:
+        wav_path, meta = synth_block(
+            cache_dir=args.cache_dir,
+            block_id=blk["blockId"],
+            text=blk["fullText"],
+            prev_text=prev_text,
+            voice_id=args.voice_id,
+            model_id=args.model_id,
+            language_code=args.language_code,
+            speed=args.speed,
+            stability=args.stability,
+            similarity=args.similarity,
+        )
+        blk["wavPath"] = wav_path
+        blk["meta"] = meta
+        prev_text = blk["fullText"]
+
+    concat_parts: list[Path] = []
+    sil_cache: dict[str, Path] = {}
+    cursor = 0.0
+
+    def add_silence(sec: float) -> None:
+        nonlocal cursor
+        key = f"{sec:.3f}"
+        if key not in sil_cache:
+            p = args.cache_dir / f"sil_{key}.wav"
+            if not p.exists():
+                make_silence(p, sec)
+            sil_cache[key] = p
+        concat_parts.append(sil_cache[key])
+        cursor += probe_duration(sil_cache[key])
+
+    add_silence(0.45)
+
+    beats_out = []
+    subtitles_out = []
+    chapter_spans: dict[str, list[float]] = {}
+    cold_open_end_sec = 0.0
+    sub_counter = 0
+
+    for blk in blocks:
+        ch = blk["chapter"]
+        wav_path = blk["wavPath"]
+        wav_dur = probe_duration(wav_path)
+        blk_start = cursor
+
+        if ch["id"] not in chapter_spans:
+            chapter_spans[ch["id"]] = [blk_start, blk_start]
+
+        al = blk["meta"]["alignment"]
+        al_chars = al["characters"]
+        al_starts = al["character_start_times_seconds"]
+        al_ends = al["character_end_times_seconds"]
+        slices = map_utterance_slices(blk["fullText"], blk["uttOffsets"], al_chars)
+
+        flat_items: list[tuple[dict, str, float, float]] = []
+        for (b, u, _, _), (a0, a1) in zip(blk["uttOffsets"], slices):
+            chunks = u.get("chunks") or [u["text"]]
+            u_spans = align_utterance_chunks(
+                chunks, al_chars[a0:a1], al_starts[a0:a1], al_ends[a0:a1], wav_dur
+            )
+            for c_txt, (cs, ce) in zip(chunks, u_spans):
+                flat_items.append((b, c_txt, cs, ce))
+
+        beat_chunks_map: dict[str, list[tuple[float, float]]] = {b["id"]: [] for b in blk["beats"]}
+        for idx, (b, c_txt, cs, ce) in enumerate(flat_items):
+            if idx + 1 < len(flat_items) and flat_items[idx + 1][0]["id"] == b["id"]:
+                next_cs = flat_items[idx + 1][2]
+                if 0 < next_cs - ce < 0.24:
+                    ce = max(ce, next_cs - 0.02)
+
+            s_abs = blk_start + cs
+            e_abs = blk_start + ce
+            if subtitles_out and round(s_abs * fps) < subtitles_out[-1]["endFrame"]:
+                s_abs = subtitles_out[-1]["endFrame"] / fps
+                e_abs = max(e_abs, s_abs + 0.25)
+
+            beat_chunks_map[b["id"]].append((s_abs, e_abs))
+            sub_counter += 1
+            subtitles_out.append({
+                "id": f"sub-{sub_counter:03d}",
+                "chapterId": ch["id"],
+                "beatId": b["id"],
+                "text": c_txt,
+                "startSec": round(s_abs, 4),
+                "endSec": round(e_abs, 4),
+                "startFrame": round(s_abs * fps),
+                "endFrame": round(e_abs * fps),
+            })
+
+        concat_parts.append(wav_path)
+        cursor += wav_dur
+        add_silence(blk["pauseAfter"])
+        blk_end = cursor
+
+        for bi, b in enumerate(blk["beats"]):
+            spans = beat_chunks_map[b["id"]]
+            b_start = blk_start if bi == 0 else spans[0][0]
+            if bi + 1 < len(blk["beats"]):
+                next_spans = beat_chunks_map[blk["beats"][bi + 1]["id"]]
+                b_end = next_spans[0][0]
+            else:
+                b_end = blk_end
+
+            beats_out.append({
+                "id": b["id"],
+                "chapterId": ch["id"],
+                "articleBlockId": b["articleBlockId"],
+                "coldOpen": bool(b.get("coldOpen", False)),
+                "startSec": round(b_start, 4),
+                "endSec": round(b_end, 4),
+                "startFrame": round(b_start * fps),
+                "endFrame": round(b_end * fps),
+            })
+            if b.get("coldOpen", False):
+                cold_open_end_sec = b_end
+
+        chapter_spans[ch["id"]][1] = blk_end
+
+    chapters_out = []
+    for idx, ch in enumerate(chapters_spec):
+        cs, ce = chapter_spans[ch["id"]]
+        if idx == 0:
+            cs = 0.0
+        chapters_out.append({
+            "id": ch["id"],
+            "index": idx,
+            "title": ch["title"],
+            "enTitle": ch.get("enTitle", ch["title"]),
+            "startSec": round(cs, 4),
+            "endSec": round(ce, 4),
+            "startFrame": round(cs * fps),
+            "endFrame": round(ce * fps),
+        })
+
+    raw_voice = args.cache_dir / "voice_raw.wav"
+    voice_out = args.out_audio_dir / args.voice_filename
+    bgm_ducked = args.out_audio_dir / args.bgm_filename
+    skip_dsp = args.timeline_only and raw_voice.exists() and voice_out.exists() and bgm_ducked.exists()
+
+    if not skip_dsp:
+        concat_txt = args.cache_dir / "concat.txt"
+        concat_txt.write_text("\n".join(f"file '{p.resolve()}'" for p in concat_parts))
+        run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+            "-c:a", "pcm_s16le", str(raw_voice),
+        ])
+
+    total_dur = probe_duration(raw_voice)
+    total_frames = int(round(total_dur * fps))
+    chapters_out[-1]["endSec"] = round(total_dur, 4)
+    chapters_out[-1]["endFrame"] = total_frames
+    beats_out[-1]["endSec"] = round(total_dur, 4)
+    beats_out[-1]["endFrame"] = total_frames
+
+    mix_stats: dict = {}
+    if not skip_dsp:
+        # Gentle studio vocal polish + 2-pass linear loudnorm calibrated for -14.0 LUFS mixed MP4
+        eq_chain = "highpass=f=80,equalizer=f=220:t=q:w=1.2:g=0.8,equalizer=f=4500:t=q:w=1.6:g=0.7"
+        m1 = subprocess.run([
+            "ffmpeg", "-hide_banner", "-i", str(raw_voice),
+            "-af", f"{eq_chain},loudnorm=I=-14.1:TP=-1.6:LRA=8:print_format=json",
+            "-f", "null", "-",
+        ], capture_output=True, text=True)
+        stats = json.loads(re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", m1.stderr, re.S).group(0))
+        run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(raw_voice),
+            "-af", (
+                f"{eq_chain},"
+                f"loudnorm=I=-14.1:TP=-1.6:LRA=8:linear=true"
+                f":measured_I={stats['input_i']}:measured_LRA={stats['input_lra']}"
+                f":measured_TP={stats['input_tp']}:measured_thresh={stats['input_thresh']}"
+                f":offset={stats['target_offset']}"
+            ),
+            "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+            str(voice_out),
+        ])
+
+        # Warm ambient harmonic pad + real FFmpeg sidechain Voice Ducking
+        bgm_raw = args.cache_dir / "bgm_raw.wav"
+        fade_out = max(0.0, total_dur - 4.0)
+        run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi",
+            "-i", (
+                f"aevalsrc="
+                f"0.16*sin(2*PI*130.81*t)*0.5*(1+0.12*sin(2*PI*0.09*t))"
+                f"+0.12*sin(2*PI*196.00*t)*0.5*(1+0.15*sin(2*PI*0.07*t+1))"
+                f"+0.10*sin(2*PI*246.94*t)*0.5*(1+0.18*sin(2*PI*0.05*t+2))"
+                f"+0.08*sin(2*PI*293.66*t)*0.5*(1+0.15*sin(2*PI*0.06*t+3))"
+                f"+0.06*sin(2*PI*329.63*t)*0.5*(1+0.20*sin(2*PI*0.04*t+4))"
+                f":s=48000:d={total_dur:.3f}"
+            ),
+            "-af", f"lowpass=f=680,highpass=f=90,volume=-21dB,afade=t=in:st=0:d=2.5,afade=t=out:st={fade_out:.2f}:d=3.8,pan=stereo|c0=c0|c1=c0",
+            "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+            str(bgm_raw),
+        ])
+        run([
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(bgm_raw), "-i", str(voice_out),
+            "-filter_complex",
+            "[0:a][1:a]sidechaincompress=threshold=0.018:ratio=5.5:attack=45:release=550:makeup=1[ducked]",
+            "-map", "[ducked]",
+            "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+            str(bgm_ducked),
+        ])
+
+        mix_check = subprocess.run([
+            "ffmpeg", "-hide_banner",
+            "-i", str(voice_out), "-i", str(bgm_ducked),
+            "-filter_complex", "[0:a]volume=1.0[v];[1:a]volume=0.80[b];[v][b]amix=inputs=2:duration=longest:normalize=0,loudnorm=I=-14:TP=-1:LRA=11:print_format=json",
+            "-f", "null", "-",
+        ], capture_output=True, text=True)
+        m_mix = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", mix_check.stderr, re.S)
+        mix_stats = json.loads(m_mix.group(0)) if m_mix else {}
+
+    cold_open_end_frame = int(round(cold_open_end_sec * fps))
+    ts_code = f"""// Auto-generated by build_elevenlabs_narration.py — ElevenLabs character-exact timeline
+export type ChapterMeta = {{
+  readonly id: string;
+  readonly index: number;
+  readonly title: string;
+  readonly enTitle: string;
+  readonly startSec: number;
+  readonly endSec: number;
+  readonly startFrame: number;
+  readonly endFrame: number;
+}};
+
+export type BeatMeta = {{
+  readonly id: string;
+  readonly chapterId: string;
+  readonly articleBlockId: string;
+  readonly coldOpen: boolean;
+  readonly startSec: number;
+  readonly endSec: number;
+  readonly startFrame: number;
+  readonly endFrame: number;
+}};
+
+export type SubtitleCue = {{
+  readonly id: string;
+  readonly chapterId: string;
+  readonly beatId: string;
+  readonly text: string;
+  readonly startSec: number;
+  readonly endSec: number;
+  readonly startFrame: number;
+  readonly endFrame: number;
+}};
+
+export const TIMELINE_FPS = {fps};
+export const TIMELINE_DURATION_SEC = {round(total_dur, 3)};
+export const TIMELINE_TOTAL_FRAMES = {total_frames};
+export const COLD_OPEN_END_FRAME = {cold_open_end_frame};
+
+export const CHAPTERS: readonly ChapterMeta[] = {json.dumps(chapters_out, ensure_ascii=False, indent=2)};
+
+export const BEATS: readonly BeatMeta[] = {json.dumps(beats_out, ensure_ascii=False, indent=2)};
+
+export const SUBTITLES: readonly SubtitleCue[] = {json.dumps(subtitles_out, ensure_ascii=False, indent=2)};
+"""
+    args.out_ts.write_text(ts_code, encoding="utf-8")
+
+    print("\n=== NARRATION & TIMELINE SUMMARY ===")
+    print(f"Total duration : {total_dur:.2f}s ({total_dur / 60:.2f} min) | {total_frames} frames @ {fps}fps")
+    print(f"Cold Open ends : {cold_open_end_sec:.2f}s (frame {cold_open_end_frame})")
+    print(f"Speaking pace  : {total_chars / max(1.0, total_dur):.2f} chars/sec | {len(subtitles_out)} subtitle cues")
+    if mix_stats:
+        print(f"Mixed Loudness : I={mix_stats.get('input_i')} LUFS, TP={mix_stats.get('input_tp')} dBTP")
+    for c in chapters_out:
+        print(f"  {c['index'] + 1:02d}. {c['title']:10s} {c['startSec']:6.1f}s - {c['endSec']:6.1f}s ({c['endSec'] - c['startSec']:5.1f}s)")
+
+
+if __name__ == "__main__":
+    main()

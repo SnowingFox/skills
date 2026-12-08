@@ -6,6 +6,7 @@ that Claude Code and other agents that read the Agent Skills format can load.
 | Skill | What it does |
 |---|---|
 | [orca-search](skills/orca-search/SKILL.md) | Web search and browsing through the [Orca](https://github.com/stablyai/orca) app's built-in browser: the skill teaches the agent to drive the browser with the `orca` CLI (any search engine, any site), and ships a shortcut script for parsed Google results and an MCP server (`google_search`, `read_page`). |
+| [article-explainer-video](skills/article-explainer-video/SKILL.md) | Turn any technical article, research blog, or paper into a dual-pane Remotion explainer video: fullscreen Cold Open, top chapter progress bar, hand-drawn animation on the left (57%), spotlight auto-scrolling original article & real figures on the right (43%), and continuous ElevenLabs v4 narration mastered to `-14 LUFS`. |
 
 ## Install
 
@@ -57,6 +58,15 @@ Tests (no network, no Orca):
 ```sh
 python3 skills/orca-search/scripts/test_orca_search.py && python3 skills/orca-search/scripts/test_mcp_server.py
 ```
+
+## article-explainer-video
+
+Requirements: Node.js + Remotion 4, `ffmpeg`/`ffprobe`, Python 3.10+, and the `elevenlabs` CLI (authenticated via `elevenlabs auth status`, or another TTS fallback).
+
+Workflow and bundled tooling:
+- **Editorial dual-pane design**: fullscreen Cold Open transitioning into a `44px` top chapter progress bar over a `57% / 43%` split stage — hand-drawn metaphorical acting on warm paper (`#F5F2EB`) on the left, live spotlight-scrolled original article & real figures (`active = 1.0`, `inactive = 0.21`) on the right.
+- **`scripts/build_elevenlabs_narration.py`**: synthesizes continuous chapter-level blocks via ElevenLabs `eleven_v4` (`convert_with_timestamps` + `--previous-text` + content-hashed disk cache), aligns beats and short single-line subtitles strictly inside each utterance slice (zero cross-beat drift), masters narration + sidechain-ducked ambient BGM to `-14 LUFS / <= -1 dBTP`, and emits typed `timelineData.ts`.
+- **`scripts/audit_timeline.py`**: validates chapter/beat/subtitle monotonicity, verifies every `articleBlockId` against `articleData.ts`, and checks rendered MP4 streams and EBU R128 loudness before delivery.
 
 ## License
 

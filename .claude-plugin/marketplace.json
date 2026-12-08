@@ -8,8 +8,8 @@
   "plugins": [
     {
       "name": "snowingfox",
-      "description": "snowingfox's agent skills. orca-search: Google web and news search through the Orca app's built-in browser, with an MCP server.",
-      "version": "0.1.0",
+      "description": "snowingfox's agent skills: orca-search (web search/browsing via Orca browser + MCP) and article-explainer-video (dual-pane Remotion explainer videos with left animation, right spotlight original article, and ElevenLabs v4 narration).",
+      "version": "0.2.0",
       "source": "./",
       "category": "productivity",
       "author": {
