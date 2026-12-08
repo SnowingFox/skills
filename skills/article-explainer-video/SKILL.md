@@ -107,7 +107,7 @@ python3 scripts/build_elevenlabs_narration.py \
   --dry-run
 ```
 
-Then run full synthesis + audio mastering + `timelineData.ts` generation (pick `--language-code zh` or `en` and a matching voice ID from [references/visual-and-script-guide.md](references/visual-and-script-guide.md)):
+Then run full synthesis + audio mastering + `timelineData.ts` generation (pick `--language-code zh` or `en`, pass `--no-bgm` for pure voiceover + Foley SFX videos, and set `ELEVENLABS_API_KEY` or `ELEVENLABS_OAUTH_TOKEN` on headless Linux/Cloud VMs so no CLI login is required):
 
 ```bash
 python3 scripts/build_elevenlabs_narration.py \
@@ -119,24 +119,22 @@ python3 scripts/build_elevenlabs_narration.py \
   --voice-id hkfHEbBvdQFNX4uWHqRF \
   --model-id eleven_v4 \
   --language-code zh \
-  --speed 1.05
+  --speed 1.05 \
+  --no-bgm
 ```
-
-- **Fallback (no ElevenLabs quota / offline)**: use `edge-tts` (with `WordBoundary` subtitles) or another TTS engine that outputs the same `CHAPTERS` / `BEATS` / `SUBTITLES` contract in `timelineData.ts` plus `-14 LUFS` voice + sidechain-ducked BGM WAVs. Avoid aggressive `atempo` (>1.12x) and keep chapter-level grouping where supported.
 
 What this script guarantees:
 - **Chapter-level continuous synthesis**: merges beats per block (`ch1_cold`, `ch1_split`,
-  `ch2`..`chN`) and passes `--previous-text` across blocks so tone flows naturally with zero
-  per-sentence splice seams or `atempo` distortion.
+  `ch2`..`chN`), passes `--previous-text` across blocks, and auto-retries HTTP 429/5xx with backoff.
+- **100% verbatim millisecond subtitle sync (default)**: splits ElevenLabs' actual spoken
+  `alignment["characters"]` at natural punctuation (`，。？！；：、`), merges short leading
+  connectors (`第一，`/`第二，`) forward, and breaks long clauses on natural CJK/word boundaries so
+  captions NEVER lag or summarize away half the narration!
 - **Disk caching**: every block's MP3, WAV, and alignment JSON are cached by content hash;
-  re-running after editing timing or 1 chapter never re-bills unchanged blocks. Pass
-  `--timeline-only` to regenerate `timelineData.ts` in <1s without touching audio.
-- **Zero-drift alignment**: maps every utterance to its exact character slice inside ElevenLabs
-  `convert_with_timestamps` alignment, then partitions subtitle chunks strictly within each
-  utterance via `difflib.SequenceMatcher`. Paraphrased subtitles can never escape their beat.
-- **Broadcast audio mastering**: applies gentle vocal EQ + 2-pass linear `loudnorm` (`-14.1 LUFS`
-  / `-1.6 dBTP`) and synthesizes a matched-duration warm ambient bed with real FFmpeg
-  `sidechaincompress` Voice Ducking so the mixed MP4 lands right on `-14.0 LUFS` / `<= -1.1 dBTP`.
+  pass `--timeline-only` to regenerate `timelineData.ts` in <1s without touching audio.
+- **Broadcast audio mastering**: applies gentle vocal EQ + 2-pass linear `loudnorm` (`-14.0 LUFS`
+  / `-1.4 dBTP` in `--no-bgm` mode, or `-14.1 LUFS` + true FFmpeg `sidechaincompress` Voice Ducking
+  when BGM is enabled).
 
 ### Stage 4: Build the Dual-Pane Remotion Composition
 
@@ -146,27 +144,30 @@ Assemble the composition using the layout and component blueprints in
 - **Cold Open (fullscreen 1920×1080)** smoothly cross-fades & reveals the top bar (`44px`) and
   **57% / 43% split stage** (`flex: 1.32` left theater / `flex: 1` right article reader) at
   `COLD_OPEN_END_FRAME`.
-- **Top Chapter Progress Bar (`TopChapterBar`)**: dark elapsed fill + terracotta playhead +
-  mini walking mascot synced to frame progress.
+- **Top Chapter Progress Bar (`TopChapterBar`)**: dark elapsed fill + dedicated `6px` bottom
+  progress rail holding the mini walking mascot so it NEVER overlaps chapter labels.
 - **Left 57% Hand-Drawn Theater**: `TransitionSeries` with `slide({ direction: "from-right" })`,
   `springTiming`, and `motionBlur={{ shutterAngle: 180, samples: 8 }}`. Pick a simple topic-fit
-  mascot or recurring visual actor (e.g., minimalist character, robot, node, or hand-sketched figure)
-  and animate concrete physical metaphors (live SVG stroke drawing, toy numerical examples, tally
-  marks, rubber stamps, sorting/moving objects) on warm paper (`#F5F2EB`) with **≥80% negative
-  space** and **2–5 char props only**.
-- **Right 43% Spotlight Reader (`ArticleReaderPanel`)**: authentic serif typography (`Newsreader`)
-  on `#FAF8F4` showing the source paper/article verbatim (headings, paragraphs, equations, and
-  original figures), auto-scrolling via `Easing.bezier(0.16, 1, 0.3, 1)` on every beat change.
-  Active block renders at `opacity: 1` with a `3px` terracotta left border; inactive context
-  recedes to `opacity: 0.21`.
-- **Single-Line Subtitle Pill (`SubtitleOverlay`)**: centered in the lower safe band (`bottom: 24px`,
-  `left/right: 96px`), never covering characters' feet or the horizon line.
-- **Audio Tracks**: Narration (`volume={1.0}`), Ducked BGM (`volume={0.80}`), and subtle paper
-  page-turn SFX J-cut 4–6 frames ahead of the Cold Open reveal and every chapter switch.
+  mascot or recurring visual actor and build **restrained interactive behavioral demos** (live
+  side-by-side cause-and-effect: e.g. pencil crossing out `.md` vs locked `.json` flipping `passes`,
+  live rubric score bars morphing an AI-slop mockup into an editorial layout, live packets flowing
+  through a Proxy/Vault or coalescing in an Event Inbox) on warm paper (`#F5F2EB`) with **≥75–80%
+  negative space** — never dump 4 static bordered text boxes like a PPT slide, and never over-animate
+  everything into visual clutter!
+- **Right 43% Spotlight Reader (`ArticleReaderPanel`)**: authentic serif typography (`Newsreader`,
+  `20.5px` body, `14.5px` monospace code blocks, plus sticky multi-article source pill when
+  synthesizing multiple posts) on `#FAF8F4`, auto-scrolling via `Easing.bezier(0.16, 1, 0.3, 1)` on
+  every beat change. Active block renders at `opacity: 1` with a `3px` terracotta left border;
+  inactive context recedes to `opacity: 0.21`.
+- **Single-Line Subtitle Pill (`SubtitleOverlay`)**: centered at `bottom: 36px` (`left/right: 96px`,
+  `fontSize: 31px`) so browser video player scrub bars never darken or cover captions.
+- **Audio Tracks**: Narration (`volume={1.0}`), optional Ducked BGM (omit when user prefers clean
+  voice-only!), and subtle paper page-turn Foley SFX J-cut 4–6 frames ahead of the Cold Open reveal
+  and every chapter switch.
 
-### Stage 5: Audit Before Rendering
+### Stage 5: Audit & Visual Spot-Check Before Rendering
 
-Run both the timeline/block validator and linter — **do not render until both exit 0**:
+Run both the timeline/block validator and linter, AND render 2–4 crisp 2.5K Retina stills (`--scale=1.5 --image-format=png`) of your densest scenes to inspect visually for any box/text overlap BEFORE spending minutes on the full render:
 
 ```bash
 python3 scripts/audit_timeline.py \
@@ -175,11 +176,16 @@ python3 scripts/audit_timeline.py \
 npm run lint
 ```
 
-### Stage 6: Render Final MP4
+### Stage 6: Render Final MP4 at 2.5K Retina Clarity (`2880×1620`)
+
+Never render text-heavy editorial videos with default JPEG-80 at 1080p (it softens thin serif text
+and code blocks on Retina displays). Render lossless PNG frames at `1.5x` scale (`2880×1620`) with
+`--crf=15`:
 
 ```bash
 npx remotion render <CompositionId> out/<video-name>.mp4 \
-  --concurrency=8 --codec=h264 --crf=18 --audio-bitrate=192k
+  --scale=1.5 --image-format=png --codec=h264 --crf=15 --audio-bitrate=192k \
+  --concurrency=12 --log=warn
 ```
 
 ### Stage 7: Final Audio & Visual Verification
@@ -210,19 +216,22 @@ npx remotion render <CompositionId> out/<video-name>.mp4 \
 
 ## Non-Negotiable Quality Laws
 
-1. **No PPT bullet boxes on the left stage.** The right pane already carries the authoritative text.
-   The left pane exists exclusively for visual storytelling: recurring character acting, objects,
-   hand-drawn strokes, and short 2–5 character prop signs.
-2. **Never splice TTS sentence-by-sentence or use FFmpeg `atempo`.** Synthesize continuous
-   chapter-level blocks with `--previous-text` and native model speed so breathing and prosody
-   sound human.
-3. **Never align paraphrased subtitles with a greedy global cursor.** Always bind each utterance
-   to its exact character slice in ElevenLabs `alignment`, then partition chunks inside that slice.
-4. **Always enforce Spotlight contrast on the right reader.** Active block `opacity: 1.0` + left
-   accent bar; inactive blocks `opacity: 0.21` (headings `0.34`). Full-opacity walls of text
-   destroy focus.
+1. **No static PPT bullet boxes on the left stage — show restrained interactive behavior.**
+   The right pane carries the authoritative text. Use the left pane for physical acting and live
+   cause-and-effect demos (e.g. a pencil crossing out `.md` vs locked `.json` flipping `passes`,
+   live score bars reacting to a UI morph, packets crossing a Proxy/Vault or batching into an
+   Inbox), while keeping animation **restrained** (clean whitespace, zero visual overload).
+2. **Never abbreviate subtitles or distort voice with FFmpeg `atempo`.** Synthesize continuous
+   chapter-level blocks at native model speed (`1.0x–1.05x`), and emit **100% verbatim captions**
+   sliced directly from ElevenLabs character timestamps so spoken audio and captions match to the
+   millisecond.
+3. **Render crisp 2.5K Retina (`2880×1620`, `--scale=1.5 --image-format=png --crf=15`).**
+   Never export small editorial text or code snippets through default low-quality 1080p JPEG.
+4. **Always enforce Spotlight contrast & clean chrome.** Active right block `opacity: 1.0` + left
+   terracotta bar; inactive blocks `opacity: 0.21`; TopChapterBar mascot on a dedicated bottom rail
+   (never overlapping tab text); subtitles raised to `bottom: 36px`.
 5. **Respect 16:9 safe areas and `-14 LUFS` loudness.** Keep action inside 90% (`>= 96px` H /
-   `>= 54px` V), critical titles inside 80%, and True Peak strictly `<= -1.0 dBTP`.
+   `>= 54px` V) and True Peak strictly `<= -1.0 dBTP`. Visually inspect key stills before full render.
 
 ## Additional Resources
 

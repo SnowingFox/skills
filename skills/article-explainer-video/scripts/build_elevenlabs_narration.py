@@ -1,18 +1,28 @@
 #!/usr/bin/env python3
 """
-Continuous ElevenLabs v4 Narration + Exact Character-Level Timeline Builder.
+Continuous ElevenLabs v4 Narration + Verbatim Character-Exact Timeline Builder.
 
-Takes a structured JSON script (chapters -> beats -> utterances -> short subtitle chunks),
-synthesizes continuous chapter-level audio blocks via `elevenlabs text-to-speech
-convert_with_timestamps` with `--previous-text` cross-chapter tone stitching and MD5 disk caching,
-aligns every beat and subtitle strictly inside its own utterance slice (zero cross-beat drift),
-masters vocal + sidechain-ducked ambient BGM to -14.0 LUFS / <= -1.1 dBTP, and emits a typed
-Remotion `timelineData.ts`.
+Takes a structured JSON script (chapters -> beats -> utterances), synthesizes continuous
+chapter-level audio blocks via ElevenLabs `eleven_v4` `with-timestamps` with `--previous-text`
+cross-chapter tone stitching, MD5 disk caching, and automatic 429/5xx retry backoff.
 
-Requirements:
-  - Python 3.10+ (stdlib only)
-  - `elevenlabs` CLI authenticated (`elevenlabs auth status`)
-  - `ffmpeg` and `ffprobe` on PATH
+Supports BOTH:
+  - Local authenticated `elevenlabs` CLI (macOS Keychain / Linux keyring)
+  - Direct HTTPS REST API via `ELEVENLABS_API_KEY` (`xi-api-key`) or `ELEVENLABS_OAUTH_TOKEN`
+    (`Authorization: Bearer ...`) — zero CLI installation required on headless Linux Cloud VMs!
+
+Subtitle sync modes:
+  - Default (`--verbatim-subtitles`): splits the ACTUAL spoken `alignment["characters"]`
+    along natural Chinese/English punctuation into crisp single-line captions (10-20 CJK width)
+    locked to exact millisecond ElevenLabs timestamps — 100% word-for-word lip-sync!
+  - Optional (`--use-script-chunks`): aligns custom `utterances[].chunks` strictly within each
+    utterance's exact character slice via `difflib.SequenceMatcher`.
+
+Audio mastering:
+  - Default: vocal EQ + 2-pass linear `loudnorm` (-14.1 LUFS) + matched sidechain-ducked BGM
+  - `--no-bgm`: masters pure voiceover directly to -14.0 LUFS / -1.4 dBTP (no BGM generated)
+
+Requirements: Python 3.10+ (stdlib only), `ffmpeg` and `ffprobe` on PATH.
 """
 
 from __future__ import annotations
@@ -22,10 +32,20 @@ import base64
 import difflib
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
+
+HARD_BREAK = set("。？！；\n")
+SOFT_BREAK = set("，：、")
+GOOD_AFTER = set(" ，、：时后里中上下的了着过")
+GOOD_BEFORE = set("把被给让却就才还而并会能在从用向和与又都全再")
 
 
 def run(cmd: list[str]) -> str:
@@ -48,13 +68,31 @@ def probe_duration(path: Path) -> float:
 
 
 def clean_match(s: str) -> str:
-    """Keep CJK characters, ASCII letters, and digits for robust alignment matching."""
+    """Keep CJK characters, ASCII letters, and digits for alignment matching."""
     return "".join(re.findall(r"[a-zA-Z0-9\u4e00-\u9fff]", s)).lower()
 
 
 def prep_tts_text(s: str) -> str:
     """Normalize punctuation for natural prosody in ElevenLabs."""
     return s.replace("——", "，").replace("「", "").replace("」", "").strip()
+
+
+def visual_len(s: str) -> float:
+    """Estimate single-line display width in CJK-equivalent characters."""
+    w = 0.0
+    for ch in s:
+        if "\u4e00" <= ch <= "\u9fff" or ch in "，。？！；：、（）《》“”":
+            w += 1.0
+        elif ch == " ":
+            w += 0.35
+        else:
+            w += 0.56
+    return w
+
+
+def clean_caption_display(s: str) -> str:
+    s = re.sub(r"\s+", " ", s).strip()
+    return s.rstrip("，。；：、").strip()
 
 
 def make_silence(path: Path, dur_sec: float) -> None:
@@ -83,6 +121,83 @@ def make_page_turn_sfx(path: Path) -> None:
     ])
 
 
+def _call_elevenlabs_api(
+    *,
+    voice_id: str,
+    model_id: str,
+    language_code: str,
+    output_format: str,
+    speed: float,
+    stability: float,
+    similarity: float,
+    text: str,
+    prev_text: str | None,
+) -> dict:
+    """Call ElevenLabs TTS with timestamps via direct REST (when env token present) or local CLI, with 429 backoff."""
+    api_key = os.environ.get("ELEVENLABS_API_KEY", "").strip()
+    bearer = os.environ.get("ELEVENLABS_OAUTH_TOKEN", "").strip()
+
+    for attempt in range(7):
+        try:
+            if api_key or bearer:
+                qs = urllib.parse.urlencode({"output_format": output_format})
+                url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/with-timestamps?{qs}"
+                payload: dict = {
+                    "text": text,
+                    "model_id": model_id,
+                    "language_code": language_code,
+                    "voice_settings": {
+                        "stability": stability,
+                        "similarity_boost": similarity,
+                        "speed": speed,
+                    },
+                }
+                if prev_text:
+                    payload["previous_text"] = prev_text[-220:]
+                headers = {"Content-Type": "application/json"}
+                if api_key:
+                    headers["xi-api-key"] = api_key
+                else:
+                    headers["Authorization"] = f"Bearer {bearer}"
+                req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=180) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            else:
+                cmd = [
+                    "elevenlabs", "text-to-speech", "convert_with_timestamps",
+                    "--voice-id", voice_id,
+                    "--model-id", model_id,
+                    "--language-code", language_code,
+                    "--output-format", output_format,
+                    "--voice-settings.speed", str(speed),
+                    "--voice-settings.stability", str(stability),
+                    "--voice-settings.similarity-boost", str(similarity),
+                    "--text", text,
+                ]
+                if prev_text:
+                    cmd += ["--previous-text", prev_text[-220:]]
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                if res.returncode == 0:
+                    return json.loads(res.stdout)
+                err_txt = (res.stdout + "\n" + res.stderr).lower()
+                if "429" in err_txt or "concurrent" in err_txt or "502" in err_txt or "503" in err_txt:
+                    raise urllib.error.HTTPError("", 429, res.stderr[-400:], {}, None)
+                raise RuntimeError(f"elevenlabs CLI error: {res.stdout[-500:]} {res.stderr[-500:]}")
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 500, 502, 503, 504) and attempt < 6:
+                wait = min(30, 3 * (2 ** attempt))
+                print(f"    [RETRY] HTTP {e.code}, waiting {wait}s (attempt {attempt + 1}/6)...", file=sys.stderr)
+                time.sleep(wait)
+                continue
+            body = ""
+            try:
+                body = e.read().decode("utf-8", errors="ignore")[:500]
+            except Exception:
+                pass
+            raise RuntimeError(f"ElevenLabs HTTP {e.code}: {body}") from e
+    raise RuntimeError("Exceeded retry attempts calling ElevenLabs API")
+
+
 def synth_block(
     *,
     cache_dir: Path,
@@ -92,11 +207,12 @@ def synth_block(
     voice_id: str,
     model_id: str,
     language_code: str,
+    output_format: str,
     speed: float,
     stability: float,
     similarity: float,
 ) -> tuple[Path, dict]:
-    """Call `elevenlabs text-to-speech convert_with_timestamps` with content-hashed caching."""
+    """Synthesize a continuous chapter block with content-hashed caching."""
     sig = f"{model_id}|{voice_id}|{language_code}|{speed}|{stability}|{similarity}|{text}"
     h = hashlib.md5(sig.encode()).hexdigest()[:12]
     json_path = cache_dir / f"{block_id}_{h}.json"
@@ -104,21 +220,18 @@ def synth_block(
     wav_path = cache_dir / f"{block_id}_{h}.wav"
 
     if not json_path.exists():
-        cmd = [
-            "elevenlabs", "text-to-speech", "convert_with_timestamps",
-            "--voice-id", voice_id,
-            "--model-id", model_id,
-            "--language-code", language_code,
-            "--output-format", "mp3_44100_128",
-            "--voice-settings.speed", str(speed),
-            "--voice-settings.stability", str(stability),
-            "--voice-settings.similarity-boost", str(similarity),
-            "--text", text,
-        ]
-        if prev_text:
-            cmd += ["--previous-text", prev_text[-220:]]
         print(f"  [API]   Generating {block_id} ({len(text)} chars)...")
-        data = json.loads(run(cmd))
+        data = _call_elevenlabs_api(
+            voice_id=voice_id,
+            model_id=model_id,
+            language_code=language_code,
+            output_format=output_format,
+            speed=speed,
+            stability=stability,
+            similarity=similarity,
+            text=text,
+            prev_text=prev_text,
+        )
         if "audio_base64" not in data:
             raise RuntimeError(f"Unexpected ElevenLabs response for {block_id}: {list(data.keys())}")
         mp3_path.write_bytes(base64.b64decode(data["audio_base64"]))
@@ -133,7 +246,6 @@ def synth_block(
         meta = json.loads(json_path.read_text())
 
     if not wav_path.exists():
-        # Convert to 48kHz stereo PCM without altering leading timestamps; gently trim dead tail silence.
         run([
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(mp3_path),
@@ -150,10 +262,7 @@ def map_utterance_slices(
     utt_offsets: list[tuple[dict, dict, int, int]],
     al_chars: list[str],
 ) -> list[tuple[int, int]]:
-    """
-    Map each utterance's [c0, c1) offset in full_text onto [a0, a1) in ElevenLabs alignment.
-    Fast 1-to-1 path when strings match identically; SequenceMatcher fallback if normalized.
-    """
+    """Map each utterance's [c0, c1) in full_text onto [a0, a1) in ElevenLabs alignment."""
     al_str = "".join(al_chars)
     if al_str == full_text:
         return [(c0, c1) for _, _, c0, c1 in utt_offsets]
@@ -187,6 +296,124 @@ def map_utterance_slices(
     return mapped
 
 
+def split_utterance_verbatim(
+    chars: list[str],
+    starts: list[float],
+    ends: list[float],
+    c0: int,
+    c1: int,
+    wav_dur: float,
+    max_width: float = 19.5,
+    min_width: float = 6.5,
+) -> list[tuple[str, float, float]]:
+    """
+    Split an exact ElevenLabs utterance slice [c0, c1) into verbatim single-line captions
+    locked to millisecond character timestamps. Zero dropped words, zero flash cues, zero drift!
+    """
+    clauses: list[tuple[int, int, str]] = []
+    seg_start = c0
+    for i in range(c0, c1):
+        ch = chars[i]
+        if ch in HARD_BREAK or ch in SOFT_BREAK:
+            if i >= seg_start:
+                clauses.append((seg_start, i + 1, "hard" if ch in HARD_BREAK else "soft"))
+            seg_start = i + 1
+    if seg_start < c1:
+        clauses.append((seg_start, c1, "hard"))
+
+    clauses = [(a, b, k) for a, b, k in clauses if clean_caption_display("".join(chars[a:b]))]
+    if not clauses:
+        return []
+
+    # Merge tiny leading connectors ("第一，", "第二，", "首先，") forward so they never flash for 0.3s
+    fwd_merged: list[tuple[int, int, str]] = []
+    i = 0
+    while i < len(clauses):
+        a, b, k = clauses[i]
+        txt = clean_caption_display("".join(chars[a:b]))
+        if k != "hard" and visual_len(txt) <= 4.5 and i + 1 < len(clauses):
+            _, nb, nk = clauses[i + 1]
+            fwd_merged.append((a, nb, nk))
+            i += 2
+            continue
+        fwd_merged.append((a, b, k))
+        i += 1
+
+    # Merge short adjacent clauses when combined width stays single-line
+    merged: list[tuple[int, int, str]] = []
+    for a, b, k in fwd_merged:
+        txt = clean_caption_display("".join(chars[a:b]))
+        if merged:
+            pa, pb, pk = merged[-1]
+            prev_txt = clean_caption_display("".join(chars[pa:pb]))
+            comb_txt = clean_caption_display("".join(chars[pa:b]))
+            if pk != "hard" and (visual_len(prev_txt) < min_width or visual_len(txt) < min_width) and visual_len(comb_txt) <= max_width:
+                merged[-1] = (pa, b, k)
+                continue
+        merged.append((a, b, k))
+
+    # Sub-split clauses longer than max_width on natural CJK/ASCII word boundaries
+    final_slices: list[tuple[int, int]] = []
+    for a, b, _ in merged:
+        txt = clean_caption_display("".join(chars[a:b]))
+        if visual_len(txt) <= max_width + 1.5:
+            final_slices.append((a, b))
+            continue
+
+        sub_a = a
+        while sub_a < b:
+            rem = clean_caption_display("".join(chars[sub_a:b]))
+            if visual_len(rem) <= max_width + 1.5:
+                final_slices.append((sub_a, b))
+                break
+            target_w = min(max_width - 1.5, visual_len(rem) / 2.0 + 0.5)
+            acc = 0.0
+            best_score = -1e9
+            best_cut = None
+            for idx_c in range(sub_a, b - 1):
+                ch = chars[idx_c]
+                nxt = chars[idx_c + 1]
+                acc += visual_len(ch)
+                if ch.isascii() and ch.isalnum() and nxt.isascii() and nxt.isalnum():
+                    continue
+                if max(5.0, target_w - 5.0) <= acc <= max_width + 0.5:
+                    score = -abs(acc - target_w)
+                    if ch in GOOD_AFTER:
+                        score += 3.5
+                    if nxt in GOOD_BEFORE:
+                        score += 3.0
+                    if score > best_score:
+                        best_score = score
+                        best_cut = idx_c + 1
+            if best_cut is None or best_cut <= sub_a:
+                acc = 0.0
+                best_cut = b
+                for idx_c in range(sub_a, b - 1):
+                    acc += visual_len(chars[idx_c])
+                    if acc >= target_w:
+                        best_cut = idx_c + 1
+                        break
+            final_slices.append((sub_a, best_cut))
+            sub_a = best_cut
+
+    out: list[tuple[str, float, float]] = []
+    for a, b in final_slices:
+        disp = clean_caption_display("".join(chars[a:b]))
+        if not disp:
+            continue
+        sp_idxs = [i for i in range(a, b) if chars[i].strip() and chars[i] not in "，。？！；：、（）《》“”「」—-"]
+        if not sp_idxs:
+            sp_idxs = [i for i in range(a, b) if chars[i].strip()]
+        if not sp_idxs:
+            continue
+        ts = min(float(starts[sp_idxs[0]]), wav_dur)
+        te = min(float(ends[sp_idxs[-1]]), wav_dur)
+        te = max(te, min(ts + 0.35, wav_dur))
+        out.append((disp, ts, te))
+
+    return out
+
+
 def align_utterance_chunks(
     chunks: list[str],
     u_chars: list[str],
@@ -194,10 +421,7 @@ def align_utterance_chunks(
     u_ends: list[float],
     wav_dur: float,
 ) -> list[tuple[float, float]]:
-    """
-    Align subtitle chunks strictly inside a SINGLE utterance's ElevenLabs character slice.
-    Guarantees zero cross-utterance/cross-beat drift and strict monotonicity.
-    """
+    """Fallback alignment when --use-script-chunks is explicitly passed."""
     clean_tl: list[tuple[str, float, float]] = []
     for ch, s, e in zip(u_chars, u_starts, u_ends):
         c = clean_match(ch)
@@ -211,7 +435,6 @@ def align_utterance_chunks(
 
     u_start = clean_tl[0][1]
     u_end = max(u_start + 0.25, clean_tl[-1][2])
-
     if len(chunks) == 1:
         return [(u_start, u_end)]
 
@@ -219,7 +442,6 @@ def align_utterance_chunks(
     utt_clean = "".join(c for c, _, _ in clean_tl)
     chunk_cleans = [clean_match(c) for c in chunks]
     joined_chunks = "".join(chunk_cleans)
-
     sm = difflib.SequenceMatcher(None, joined_chunks, utt_clean, autojunk=False)
     blocks = sm.get_matching_blocks()[:-1]
 
@@ -262,28 +484,30 @@ def align_utterance_chunks(
         if ce < cs + 0.25:
             ce = min(u_end, cs + 0.25)
         spans.append((cs, ce))
-
     if spans:
         spans[-1] = (spans[-1][0], max(spans[-1][1], u_end))
     return spans
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Build ElevenLabs v4 continuous narration & Remotion timelineData.ts")
+    p = argparse.ArgumentParser(description="Build ElevenLabs v4 continuous narration & verbatim Remotion timelineData.ts")
     p.add_argument("--script", required=True, type=Path, help="Path to script.json")
-    p.add_argument("--out-audio-dir", required=True, type=Path, help="Output folder for voice & ducked BGM WAVs")
+    p.add_argument("--out-audio-dir", required=True, type=Path, help="Output folder for voice (and optional BGM) WAVs")
     p.add_argument("--out-ts", required=True, type=Path, help="Output path for timelineData.ts")
     p.add_argument("--cache-dir", default=Path(".cache/elevenlabs_narration"), type=Path)
     p.add_argument("--out-sfx", type=Path, default=None, help="Optional path to generate sfx-page-turn.wav if missing")
     p.add_argument("--voice-id", default="hkfHEbBvdQFNX4uWHqRF", help="ElevenLabs voice ID (default: Stacy)")
     p.add_argument("--model-id", default="eleven_v4", help="ElevenLabs model ID (default: eleven_v4)")
     p.add_argument("--language-code", default="zh", help="ISO language code (zh, en, ja, ...)")
+    p.add_argument("--output-format", default="mp3_44100_128", help="ElevenLabs output format (e.g. mp3_44100_128 or mp3_44100_192)")
     p.add_argument("--speed", type=float, default=1.05)
     p.add_argument("--stability", type=float, default=0.45)
     p.add_argument("--similarity", type=float, default=0.78)
     p.add_argument("--fps", type=int, default=None, help="Override FPS from script.json (default 30)")
     p.add_argument("--voice-filename", default="explainer-voice.wav")
     p.add_argument("--bgm-filename", default="explainer-bgm-ducked.wav")
+    p.add_argument("--no-bgm", action="store_true", help="Master pure voiceover to -14.0 LUFS / -1.4 dBTP without BGM")
+    p.add_argument("--use-script-chunks", action="store_true", help="Align script.json chunks instead of verbatim spoken alignment")
     p.add_argument("--timeline-only", action="store_true", help="Skip audio DSP; rebuild timelineData.ts from cache")
     p.add_argument("--dry-run", action="store_true", help="Print character count & block plan without calling API")
     return p.parse_args()
@@ -295,7 +519,6 @@ def main() -> None:
     chapters_spec = spec["chapters"]
     fps = args.fps or int(spec.get("fps", 30))
 
-    # Split into continuous blocks: separate coldOpen beats from split-screen beats in ch1
     blocks = []
     for idx, ch in enumerate(chapters_spec):
         cold_beats = [b for b in ch["beats"] if b.get("coldOpen")]
@@ -328,13 +551,14 @@ def main() -> None:
         blk["uttOffsets"] = utt_offsets
         total_chars += len(blk["fullText"])
 
-    print(f"Narration Plan: {len(blocks)} continuous blocks, {total_chars} chars total.")
+    mode = "custom-chunks" if args.use_script_chunks else "verbatim-exact"
+    print(f"Narration Plan: {len(blocks)} continuous blocks, {total_chars} chars | subtitles={mode} | bgm={'off' if args.no_bgm else 'ducked'}")
     print(f"Model: {args.model_id} | Voice: {args.voice_id} | Lang: {args.language_code} | Speed: {args.speed}")
     for blk in blocks:
         print(f"  - {blk['blockId']:12s}: {len(blk['fullText']):4d} chars ({len(blk['beats'])} beats)")
 
     if args.dry_run:
-        print("\n[DRY RUN] No API calls executed. Check quota via `elevenlabs user get`.")
+        print("\n[DRY RUN] No API calls executed.")
         return
 
     args.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -355,6 +579,7 @@ def main() -> None:
             voice_id=args.voice_id,
             model_id=args.model_id,
             language_code=args.language_code,
+            output_format=args.output_format,
             speed=args.speed,
             stability=args.stability,
             similarity=args.similarity,
@@ -403,25 +628,28 @@ def main() -> None:
 
         flat_items: list[tuple[dict, str, float, float]] = []
         for (b, u, _, _), (a0, a1) in zip(blk["uttOffsets"], slices):
-            chunks = u.get("chunks") or [u["text"]]
-            u_spans = align_utterance_chunks(
-                chunks, al_chars[a0:a1], al_starts[a0:a1], al_ends[a0:a1], wav_dur
-            )
-            for c_txt, (cs, ce) in zip(chunks, u_spans):
-                flat_items.append((b, c_txt, cs, ce))
+            if args.use_script_chunks and u.get("chunks"):
+                chunks = u["chunks"]
+                u_spans = align_utterance_chunks(chunks, al_chars[a0:a1], al_starts[a0:a1], al_ends[a0:a1], wav_dur)
+                for c_txt, (cs, ce) in zip(chunks, u_spans):
+                    flat_items.append((b, c_txt, cs, ce))
+            else:
+                cues = split_utterance_verbatim(al_chars, al_starts, al_ends, a0, a1, wav_dur)
+                for disp, cs, ce in cues:
+                    flat_items.append((b, disp, cs, ce))
 
         beat_chunks_map: dict[str, list[tuple[float, float]]] = {b["id"]: [] for b in blk["beats"]}
         for idx, (b, c_txt, cs, ce) in enumerate(flat_items):
             if idx + 1 < len(flat_items) and flat_items[idx + 1][0]["id"] == b["id"]:
                 next_cs = flat_items[idx + 1][2]
-                if 0 < next_cs - ce < 0.24:
+                if 0 < next_cs - ce < 0.22:
                     ce = max(ce, next_cs - 0.02)
 
             s_abs = blk_start + cs
             e_abs = blk_start + ce
             if subtitles_out and round(s_abs * fps) < subtitles_out[-1]["endFrame"]:
                 s_abs = subtitles_out[-1]["endFrame"] / fps
-                e_abs = max(e_abs, s_abs + 0.25)
+                e_abs = max(e_abs, s_abs + 0.30)
 
             beat_chunks_map[b["id"]].append((s_abs, e_abs))
             sub_counter += 1
@@ -484,7 +712,7 @@ def main() -> None:
     raw_voice = args.cache_dir / "voice_raw.wav"
     voice_out = args.out_audio_dir / args.voice_filename
     bgm_ducked = args.out_audio_dir / args.bgm_filename
-    skip_dsp = args.timeline_only and raw_voice.exists() and voice_out.exists() and bgm_ducked.exists()
+    skip_dsp = args.timeline_only and raw_voice.exists() and voice_out.exists() and (args.no_bgm or bgm_ducked.exists())
 
     if not skip_dsp:
         concat_txt = args.cache_dir / "concat.txt"
@@ -504,11 +732,12 @@ def main() -> None:
 
     mix_stats: dict = {}
     if not skip_dsp:
-        # Gentle studio vocal polish + 2-pass linear loudnorm calibrated for -14.0 LUFS mixed MP4
+        target_i = -14.0 if args.no_bgm else -14.1
+        target_tp = -1.4 if args.no_bgm else -1.6
         eq_chain = "highpass=f=80,equalizer=f=220:t=q:w=1.2:g=0.8,equalizer=f=4500:t=q:w=1.6:g=0.7"
         m1 = subprocess.run([
             "ffmpeg", "-hide_banner", "-i", str(raw_voice),
-            "-af", f"{eq_chain},loudnorm=I=-14.1:TP=-1.6:LRA=8:print_format=json",
+            "-af", f"{eq_chain},loudnorm=I={target_i}:TP={target_tp}:LRA=8:print_format=json",
             "-f", "null", "-",
         ], capture_output=True, text=True)
         stats = json.loads(re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", m1.stderr, re.S).group(0))
@@ -517,7 +746,7 @@ def main() -> None:
             "-i", str(raw_voice),
             "-af", (
                 f"{eq_chain},"
-                f"loudnorm=I=-14.1:TP=-1.6:LRA=8:linear=true"
+                f"loudnorm=I={target_i}:TP={target_tp}:LRA=8:linear=true"
                 f":measured_I={stats['input_i']}:measured_LRA={stats['input_lra']}"
                 f":measured_TP={stats['input_tp']}:measured_thresh={stats['input_thresh']}"
                 f":offset={stats['target_offset']}"
@@ -526,46 +755,45 @@ def main() -> None:
             str(voice_out),
         ])
 
-        # Warm ambient harmonic pad + real FFmpeg sidechain Voice Ducking
-        bgm_raw = args.cache_dir / "bgm_raw.wav"
-        fade_out = max(0.0, total_dur - 4.0)
-        run([
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-f", "lavfi",
-            "-i", (
-                f"aevalsrc="
-                f"0.16*sin(2*PI*130.81*t)*0.5*(1+0.12*sin(2*PI*0.09*t))"
-                f"+0.12*sin(2*PI*196.00*t)*0.5*(1+0.15*sin(2*PI*0.07*t+1))"
-                f"+0.10*sin(2*PI*246.94*t)*0.5*(1+0.18*sin(2*PI*0.05*t+2))"
-                f"+0.08*sin(2*PI*293.66*t)*0.5*(1+0.15*sin(2*PI*0.06*t+3))"
-                f"+0.06*sin(2*PI*329.63*t)*0.5*(1+0.20*sin(2*PI*0.04*t+4))"
-                f":s=48000:d={total_dur:.3f}"
-            ),
-            "-af", f"lowpass=f=680,highpass=f=90,volume=-21dB,afade=t=in:st=0:d=2.5,afade=t=out:st={fade_out:.2f}:d=3.8,pan=stereo|c0=c0|c1=c0",
-            "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
-            str(bgm_raw),
-        ])
-        run([
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(bgm_raw), "-i", str(voice_out),
-            "-filter_complex",
-            "[0:a][1:a]sidechaincompress=threshold=0.018:ratio=5.5:attack=45:release=550:makeup=1[ducked]",
-            "-map", "[ducked]",
-            "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
-            str(bgm_ducked),
-        ])
-
-        mix_check = subprocess.run([
-            "ffmpeg", "-hide_banner",
-            "-i", str(voice_out), "-i", str(bgm_ducked),
-            "-filter_complex", "[0:a]volume=1.0[v];[1:a]volume=0.80[b];[v][b]amix=inputs=2:duration=longest:normalize=0,loudnorm=I=-14:TP=-1:LRA=11:print_format=json",
-            "-f", "null", "-",
-        ], capture_output=True, text=True)
-        m_mix = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", mix_check.stderr, re.S)
-        mix_stats = json.loads(m_mix.group(0)) if m_mix else {}
+        if not args.no_bgm:
+            bgm_raw = args.cache_dir / "bgm_raw.wav"
+            fade_out = max(0.0, total_dur - 4.0)
+            run([
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi",
+                "-i", (
+                    f"aevalsrc="
+                    f"0.16*sin(2*PI*130.81*t)*0.5*(1+0.12*sin(2*PI*0.09*t))"
+                    f"+0.12*sin(2*PI*196.00*t)*0.5*(1+0.15*sin(2*PI*0.07*t+1))"
+                    f"+0.10*sin(2*PI*246.94*t)*0.5*(1+0.18*sin(2*PI*0.05*t+2))"
+                    f"+0.08*sin(2*PI*293.66*t)*0.5*(1+0.15*sin(2*PI*0.06*t+3))"
+                    f"+0.06*sin(2*PI*329.63*t)*0.5*(1+0.20*sin(2*PI*0.04*t+4))"
+                    f":s=48000:d={total_dur:.3f}"
+                ),
+                "-af", f"lowpass=f=680,highpass=f=90,volume=-21dB,afade=t=in:st=0:d=2.5,afade=t=out:st={fade_out:.2f}:d=3.8,pan=stereo|c0=c0|c1=c0",
+                "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                str(bgm_raw),
+            ])
+            run([
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(bgm_raw), "-i", str(voice_out),
+                "-filter_complex",
+                "[0:a][1:a]sidechaincompress=threshold=0.018:ratio=5.5:attack=45:release=550:makeup=1[ducked]",
+                "-map", "[ducked]",
+                "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                str(bgm_ducked),
+            ])
+            mix_check = subprocess.run([
+                "ffmpeg", "-hide_banner",
+                "-i", str(voice_out), "-i", str(bgm_ducked),
+                "-filter_complex", "[0:a]volume=1.0[v];[1:a]volume=0.80[b];[v][b]amix=inputs=2:duration=longest:normalize=0,loudnorm=I=-14:TP=-1:LRA=11:print_format=json",
+                "-f", "null", "-",
+            ], capture_output=True, text=True)
+            m_mix = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", mix_check.stderr, re.S)
+            mix_stats = json.loads(m_mix.group(0)) if m_mix else {}
 
     cold_open_end_frame = int(round(cold_open_end_sec * fps))
-    ts_code = f"""// Auto-generated by build_elevenlabs_narration.py — ElevenLabs character-exact timeline
+    ts_code = f"""// Auto-generated by build_elevenlabs_narration.py — ElevenLabs verbatim character-exact timeline
 export type ChapterMeta = {{
   readonly id: string;
   readonly index: number;
@@ -615,7 +843,7 @@ export const SUBTITLES: readonly SubtitleCue[] = {json.dumps(subtitles_out, ensu
     print("\n=== NARRATION & TIMELINE SUMMARY ===")
     print(f"Total duration : {total_dur:.2f}s ({total_dur / 60:.2f} min) | {total_frames} frames @ {fps}fps")
     print(f"Cold Open ends : {cold_open_end_sec:.2f}s (frame {cold_open_end_frame})")
-    print(f"Speaking pace  : {total_chars / max(1.0, total_dur):.2f} chars/sec | {len(subtitles_out)} subtitle cues")
+    print(f"Speaking pace  : {total_chars / max(1.0, total_dur):.2f} chars/sec | {len(subtitles_out)} subtitle cues ({mode})")
     if mix_stats:
         print(f"Mixed Loudness : I={mix_stats.get('input_i')} LUFS, TP={mix_stats.get('input_tp')} dBTP")
     for c in chapters_out:
