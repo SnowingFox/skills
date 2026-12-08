@@ -146,19 +146,27 @@ Assemble the composition using the layout and component blueprints in
   `COLD_OPEN_END_FRAME`.
 - **Top Chapter Progress Bar (`TopChapterBar`)**: dark elapsed fill + dedicated `6px` bottom
   progress rail holding the mini walking mascot so it NEVER overlaps chapter labels.
-- **Left 57% Hand-Drawn Theater**: `TransitionSeries` with `slide({ direction: "from-right" })`,
-  `springTiming`, and `motionBlur={{ shutterAngle: 180, samples: 8 }}`. Pick a simple topic-fit
-  mascot or recurring visual actor and build **restrained interactive behavioral demos** (live
-  side-by-side cause-and-effect: e.g. pencil crossing out `.md` vs locked `.json` flipping `passes`,
-  live rubric score bars morphing an AI-slop mockup into an editorial layout, live packets flowing
-  through a Proxy/Vault or coalescing in an Event Inbox) on warm paper (`#F5F2EB`) with **≥75–80%
-  negative space** — never dump 4 static bordered text boxes like a PPT slide, and never over-animate
-  everything into visual clutter!
-- **Right 43% Spotlight Reader (`ArticleReaderPanel`)**: authentic serif typography (`Newsreader`,
-  `20.5px` body, `14.5px` monospace code blocks, plus sticky multi-article source pill when
-  synthesizing multiple posts) on `#FAF8F4`, auto-scrolling via `Easing.bezier(0.16, 1, 0.3, 1)` on
-  every beat change. Active block renders at `opacity: 1` with a `3px` terracotta left border;
-  inactive context recedes to `opacity: 0.21`.
+- **Left 57% Hand-Drawn Theater (Disney / Cartoon Physical Acting)**: `TransitionSeries` with
+  `slide({ direction: "from-right" })`, `springTiming`, and `motionBlur={{ shutterAngle: 180, samples: 8 }}`,
+  framed inside a rounded editorial mat (`borderRadius: 10px`, `border: 1px solid #DFD9CC`).
+  - **Protagonist scale**: keep the mascot large and expressive (`scale: 1.16–1.30`) so it physically
+    acts out every concept on the warm paper hill (`#F4F1E8`) with **≥75–80% negative space**.
+  - **Progressive Story-Built Architecture Diagrams**: NEVER dump a complete flowchart or 4 static
+    rounded PPT cards all at once on frame 0! Build diagrams **step-by-step in lockstep with
+    narration** through tangible physical props (`RingingClock`, `MailboxPost` with popping red flag,
+    `FlyingLetter` along curved Bézier motion arcs, `WoodenPoleGauge` with sliding terracotta flags,
+    `BalanceScale`, `TornPaper` physically ripping old assumptions in half, rustic `PinnedBoard` with
+    red thumbtack & live checkmarks).
+  - **Auto-sizing zero-overflow containers**: every signboard, stamp, and nameplate MUST auto-compute
+    width from exact CJK/ASCII text metrics (`+48px` padding) so text NEVER overflows borders.
+  - **Restraint & 4-Tone Harmony**: keep palette calm (`#F4F1E8` paper, `#D6D0C4` taupe hill, `#262421`
+    charcoal ink, `#BE442C` terracotta accent) — clean, uncrowded, never garish or hyperactive.
+- **Right 43% Pop-Out & Zoom Spotlight Reader (`ArticleReaderPanel`)**: authentic serif typography
+  (`Newsreader`, `20.5px` body, `14.5px` monospace code blocks, sticky multi-article source pill)
+  framed in a matching rounded card (`#FAF8F4`). When narration enters a beat, the active paragraph,
+  code snippet, or real figure **physically lifts off the page** via a spring pop-out callout card
+  (`scale: 1.0 -> 1.044`, `#FFFDF9` surface, warm drop shadow, `4px` terracotta left bar + subtle lead
+  highlight) while surrounding context recedes to `0.22` opacity!
 - **Single-Line Subtitle Pill (`SubtitleOverlay`)**: centered at `bottom: 36px` (`left/right: 96px`,
   `fontSize: 31px`) so browser video player scrub bars never darken or cover captions.
 - **Audio Tracks**: Narration (`volume={1.0}`), optional Ducked BGM (omit when user prefers clean
