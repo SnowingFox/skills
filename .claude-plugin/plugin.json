@@ -1,6 +1,6 @@
 {
   "name": "snowingfox",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "snowingfox's agent skills: orca-search (web search/browsing via Orca browser + MCP) and article-explainer-video (dual-pane Remotion explainer videos with left animation, right spotlight original article, and ElevenLabs v4 narration).",
   "author": {
     "name": "snowingfox"

@@ -61,11 +61,11 @@ python3 skills/orca-search/scripts/test_orca_search.py && python3 skills/orca-se
 
 ## article-explainer-video
 
-Requirements: Node.js + Remotion 4, `ffmpeg`/`ffprobe`, Python 3.10+, and the `elevenlabs` CLI (authenticated via `elevenlabs auth status`, or another TTS fallback).
+Requirements: Node.js + Remotion 4, `ffmpeg`/`ffprobe`, Python 3.10+, and either an authenticated `elevenlabs` CLI (`elevenlabs auth status`) or `ELEVENLABS_API_KEY` / `ELEVENLABS_OAUTH_TOKEN` on headless Linux/Cloud VMs.
 
 Workflow and bundled tooling:
-- **Editorial dual-pane design**: fullscreen Cold Open transitioning into a `44px` top chapter progress bar over a `57% / 43%` split stage — hand-drawn metaphorical acting on warm paper (`#F5F2EB`) on the left, live spotlight-scrolled original article & real figures (`active = 1.0`, `inactive = 0.21`) on the right.
-- **`scripts/build_elevenlabs_narration.py`**: synthesizes continuous chapter-level blocks via ElevenLabs `eleven_v4` (`convert_with_timestamps` + `--previous-text` + content-hashed disk cache), aligns beats and short single-line subtitles strictly inside each utterance slice (zero cross-beat drift), masters narration + sidechain-ducked ambient BGM to `-14 LUFS / <= -1 dBTP`, and emits typed `timelineData.ts`.
+- **V3 Editorial dual-pane design**: fullscreen Cold Open transitioning into a warm `#EBE6DA` editorial mat with a `48px` top chapter progress bar (dedicated `6px` bottom mascot rail so titles are never covered) over a `57% / 43%` split stage — progressive Disney-inspired physical cartoon acting on the left (`CartoonProps`: `FlyingLetter`, `MailboxPost`, `WoodenPoleGauge`, `BalanceScale`, `TornPaper`, `PinnedBoard`, `RingingClock`, auto-width zero-overflow signs), and a **Pop-Out & Zoom** spotlight reader (`scale 1.044` elevated `#FFFDF9` active card, `0.22` inactive fade) on the right, rendered at **2.5K Retina (`2880×1620`, PNG + CRF 14)**.
+- **`scripts/build_elevenlabs_narration.py`**: synthesizes continuous chapter-level blocks via ElevenLabs `eleven_v4` (local CLI or direct HTTPS Bearer/API key with automatic 429 retry + `--previous-text` + MD5 cache), slices **100% verbatim millisecond-synced subtitles** straight from character timestamps, supports `--no-bgm` pure voiceover (`-14.0 LUFS / -1.4 dBTP`) or sidechain-ducked BGM, and emits typed `timelineData.ts`.
 - **`scripts/audit_timeline.py`**: validates chapter/beat/subtitle monotonicity, verifies every `articleBlockId` against `articleData.ts`, and checks rendered MP4 streams and EBU R128 loudness before delivery.
 
 ## License
