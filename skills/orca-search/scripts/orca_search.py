@@ -42,6 +42,7 @@ import re
 import subprocess
 import fcntl
 import sys
+import tempfile
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -153,14 +154,32 @@ def read_count(path=None):
     return d["date"], int(d.get("n", 0)), d.get("captcha_at") or None
 
 
+def _write_json(path, data):
+    """Write `data` as JSON to `path` atomically (temp file + rename), so a crash, a full disk or a concurrent reader
+    sees either the old file or the new one, never a half-written one. A truncated count file reads as 0 (the daily
+    cap and the captcha stamp are lost); a truncated tab state forgets saved tabs, which then leak as orphans."""
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d or ".", prefix=os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def write_count(n, captcha, path=None):
     """Store today's count. captcha=True stamps the time of this captcha; False keeps the last stamp of the day."""
     path = path or COUNT
     at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if captcha else read_count(path)[2]
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        json.dump({"date": today(), "n": n, "captcha_at": at}, f)
-    os.chmod(path, 0o600)
+    _write_json(path, {"date": today(), "n": n, "captcha_at": at})
 
 
 DDG_WHEN = {"h": "d", "d": "d", "w": "w", "m": "m", "y": "y"}  # DuckDuckGo has no past-hour filter
@@ -251,8 +270,7 @@ def page_id(run=subprocess.run, state=None, slot=0):
         d["pages"] = pages
         if slot == 0:
             d["page"] = pid
-        with open(state, "w") as f:
-            json.dump(d, f)
+        _write_json(state, d)
     return pid
 
 
@@ -448,7 +466,8 @@ def main(argv=None):
 
 def close_slot(slot, run=subprocess.run, state=None):
     """Close this slot's tab after every run (idle tabs cost memory) and forget it, so the next run opens
-    a fresh one. Best effort: a failed close is reported, never raised."""
+    a fresh one. Best effort: a failed close is reported, never raised, and the tab stays recorded so the
+    next run reuses or closes it instead of leaking an unrecorded tab."""
     state = state or STATE
     with _FileLock(state + ".lock"):
         try:
@@ -456,17 +475,25 @@ def close_slot(slot, run=subprocess.run, state=None):
         except (OSError, ValueError):
             return
         pages = d.get("pages") or ({"0": d["page"]} if d.get("page") else {})
-        pid = pages.pop(str(slot), None)
+        pid = pages.get(str(slot))
+    if not pid:
+        return
+    try:
+        orca(["tab", "close", "--page", pid], run, timeout=20)
+    except RuntimeError as e:
+        print(f"orca_search: could not close tab {pid}: {e}", file=sys.stderr)
+        return  # keep it in the state: the next run reuses or closes it rather than leaking it
+    with _FileLock(state + ".lock"):
+        try:
+            d = json.load(open(state))
+        except (OSError, ValueError):
+            return
+        pages = d.get("pages") or ({"0": d["page"]} if d.get("page") else {})
+        pages.pop(str(slot), None)
         if slot == 0:
             d.pop("page", None)
         d["pages"] = pages
-        with open(state, "w") as f:
-            json.dump(d, f)
-    if pid:
-        try:
-            orca(["tab", "close", "--page", pid], run, timeout=20)
-        except RuntimeError as e:
-            print(f"orca_search: could not close tab {pid}: {e}", file=sys.stderr)
+        _write_json(state, d)
 
 
 def _read(a, slot):
