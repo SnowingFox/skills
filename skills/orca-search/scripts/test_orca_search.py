@@ -252,6 +252,44 @@ def test_close_slot_closes_and_forgets_tab():
         m.close_slot(2, run=fake([]), state=st)  # nothing saved for slot 2: no orca call
 
 
+def test_ai_overview_is_read_before_resolve_all_moves_the_tab():
+    """--ai --resolve-all: the overview is on the result page, so read it before the links are followed in that tab."""
+    page = {"url": "https://www.google.com/search?q=q", "blocked": False,
+            "results": [{"title": "T", "source": "s", "age": "", "snippet": "", "url": "https://www.google.com/goto?url=A"}]}
+    current = {"url": ""}
+
+    def goto(argv):
+        url = argv[argv.index("--url") + 1]
+        current["url"] = "https://news.example.com/a" if "/goto?url=A" in url else url  # the check page lands on the article
+        return ok({"effects": {"url": current["url"]}})
+
+    def read(_):
+        on_results = "google.com/search" in current["url"]
+        return ok({"content": "AI Overview\nAnswer text.\nAI responses may include mistakes." if on_results else "article body"})
+
+    run = fake([("curl", "200 "), ("tab list", ok({"tabs": []})), ("tab create", ok({"browserPageId": "p1"})),
+                (" goto ", goto), (" wait ", ok({})), (" eval ", ok({"result": json.dumps(page)})), (" read", read)])
+    with tempfile.TemporaryDirectory() as d:
+        orig, m.STATE = m.STATE, os.path.join(d, "s.json")
+        try:
+            res = m.run_search("q", ai=True, resolve_all=True, run=run, sleep=lambda s: None)
+        finally:
+            m.STATE = orig
+    assert res["results"][0]["link"] == "https://news.example.com/a", res["results"]
+    assert res["ai_overview"] and "Answer text." in res["ai_overview"], res["ai_overview"]
+
+
+def test_rejects_counts_and_chars_that_would_cut_the_wrong_end():
+    """-n 0/-3 dropped every (or the last) result and a negative --max-chars trimmed the page from the end: refuse them."""
+    for argv in (["-n", "0", "x"], ["-n", "-3", "x"], ["--max-chars", "-1", "x"], ["--read", "https://e.com", "--max-chars", "-5"]):
+        try:
+            m.main(argv)
+        except SystemExit as e:
+            assert e.code == 2, (argv, e.code)
+        else:
+            raise AssertionError(f"accepted {argv}")
+
+
 def test_read_refuses_non_http_urls():
     for u in ("file:///etc/passwd", "javascript:alert(1)", "example.com"):
         try:

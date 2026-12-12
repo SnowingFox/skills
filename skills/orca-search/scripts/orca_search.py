@@ -260,6 +260,16 @@ def run_search(query, n=10, news=False, when=None, ai=False, resolve_all=False, 
     page = json.loads(orca(["eval", "--page", pid, "--expression", EXTRACT_JS], run)["result"])
     out = {"query": query, "news": news, "when": when, "page_url": page["url"], "blocked": page["blocked"],
            "results": page["results"][:n], "ai_overview": None, "page": pid}
+    if ai and not page["blocked"]:
+        # The AI Overview streams in after the load event: read up to three times, two seconds apart. Read it now, while
+        # the tab still shows this result page: --resolve-all navigates that tab away below.
+        for i in range(3):
+            text = ai_overview(orca(["exec", "--page", pid, "--command", "read"], run).get("content", ""))
+            if text:
+                out["ai_overview"] = text
+                break
+            if i < 2:
+                sleep(2)
     with ThreadPoolExecutor(max_workers=6) as ex:
         for r, real in zip(out["results"], ex.map(lambda r: resolve(r["url"], run=run), out["results"])):
             r["link"] = real
@@ -268,15 +278,6 @@ def run_search(query, n=10, news=False, when=None, ai=False, resolve_all=False, 
     for r in out["results"] if resolve_all else []:
         if "google." in urllib.parse.urlparse(r["link"]).netloc:
             r["link"] = browser_resolve(pid, r["url"], run)
-    if ai and not page["blocked"]:
-        # The AI Overview streams in after the load event: read up to three times, two seconds apart.
-        for i in range(3):
-            text = ai_overview(orca(["exec", "--page", pid, "--command", "read"], run).get("content", ""))
-            if text:
-                out["ai_overview"] = text
-                break
-            if i < 2:
-                sleep(2)
     return out
 
 
@@ -401,17 +402,27 @@ def same_query(page_url, query):
     return q.strip().lower() == query.strip().lower()
 
 
+def _int_at_least(lo):
+    """An argparse type: an int >= lo (a negative -n or --max-chars would cut the results or the text from the wrong end)."""
+    def parse(text):
+        v = int(text)
+        if v < lo:
+            raise argparse.ArgumentTypeError(f"must be {lo} or more")
+        return v
+    return parse
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("query", nargs="?", help="search query (omit with --read)")
     ap.add_argument("--read", metavar="URL", help="read this page in an Orca tab instead of searching")
-    ap.add_argument("-n", type=int, default=10)
+    ap.add_argument("-n", type=_int_at_least(1), default=10)
     ap.add_argument("--news", action="store_true")
     ap.add_argument("--when", choices=sorted(WHEN))
     ap.add_argument("--ai", action="store_true")
     ap.add_argument("--open", type=int, metavar="K")
     ap.add_argument("--resolve-all", action="store_true", help="follow links Google holds back in the browser (slow)")
-    ap.add_argument("--max-chars", type=int, default=6000)
+    ap.add_argument("--max-chars", type=_int_at_least(0), default=6000)
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
