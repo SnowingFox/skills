@@ -34,11 +34,20 @@ jobs:
           printf 'Compiling %d file(s)\n' "${#files[@]}"
           python3 -m py_compile "${files[@]}"
 
-      - name: Run orca_search tests
-        run: python3 skills/orca-search/scripts/test_orca_search.py
-
-      - name: Run MCP server tests
-        run: python3 skills/orca-search/scripts/test_mcp_server.py
+      - name: Run every skill test file
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' files < <(find skills -type f -path '*/scripts/test_*.py' -print0 | sort -z)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No skill tests found under skills/**/scripts/test_*.py" >&2
+            exit 1
+          fi
+          printf 'Running %d test file(s)\n' "${#files[@]}"
+          for file in "${files[@]}"; do
+            echo "==> $file"
+            python3 "$file"
+          done
 
       - name: Validate plugin and marketplace manifests
         shell: bash
