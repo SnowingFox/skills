@@ -95,6 +95,16 @@ def clean_caption_display(s: str) -> str:
     return s.rstrip("，。；：、").strip()
 
 
+def concat_file_line(path: Path) -> str:
+    """Render one ffmpeg concat-demuxer `file` line with the path safely single-quoted.
+
+    ffmpeg ends a quoted run at the first `'`, so a literal apostrophe in a path (e.g. a
+    project under `/home/o'brien/`) must close the quote, emit an escaped quote, and reopen
+    it. Backslashes are copied verbatim inside quotes, so they are left alone.
+    """
+    return "file '" + str(path).replace("'", "'\\''") + "'"
+
+
 def make_silence(path: Path, dur_sec: float) -> None:
     run([
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -214,6 +224,10 @@ def synth_block(
 ) -> tuple[Path, dict]:
     """Synthesize a continuous chapter block with content-hashed caching."""
     sig = f"{model_id}|{voice_id}|{language_code}|{speed}|{stability}|{similarity}|{text}"
+    # `previous_text` conditions this block's prosody, so a different stitching context
+    # must miss the cache; key it on the same 220-char tail that is actually sent.
+    if prev_text:
+        sig += f"|prev:{prev_text[-220:]}"
     h = hashlib.md5(sig.encode()).hexdigest()[:12]
     json_path = cache_dir / f"{block_id}_{h}.json"
     mp3_path = cache_dir / f"{block_id}_{h}.mp3"
@@ -736,7 +750,7 @@ def main() -> None:
 
     if not skip_dsp:
         concat_txt = args.cache_dir / "concat.txt"
-        concat_txt.write_text("\n".join(f"file '{p.resolve()}'" for p in concat_parts), encoding="utf-8")
+        concat_txt.write_text("\n".join(concat_file_line(p.resolve()) for p in concat_parts), encoding="utf-8")
         run([
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-f", "concat", "-safe", "0", "-i", str(concat_txt),
