@@ -3,6 +3,15 @@
 Agent skills by [snowingfox](https://github.com/SnowingFox). Each skill is a folder under `skills/` with a `SKILL.md`
 that Claude Code and other agents that read the Agent Skills format can load.
 
+## Tests
+
+```sh
+# orca-search
+python3 skills/orca-search/scripts/test_orca_search.py && python3 skills/orca-search/scripts/test_mcp_server.py
+# article-explainer-video
+python3 skills/article-explainer-video/scripts/test_audit_timeline.py && python3 skills/article-explainer-video/scripts/test_build_narration.py && python3 skills/article-explainer-video/scripts/test_build_narration_flags.py
+```
+
 | Skill | What it does |
 |---|---|
 | [orca-search](skills/orca-search/SKILL.md) | Web search and browsing through the [Orca](https://github.com/stablyai/orca) app's built-in browser: the skill teaches the agent to drive the browser with the `orca` CLI (any search engine, any site), and ships a shortcut script for parsed Google results and an MCP server (`google_search`, `read_page`). |
