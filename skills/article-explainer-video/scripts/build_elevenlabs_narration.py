@@ -240,10 +240,10 @@ def synth_block(
             "normalized_alignment": data.get("normalized_alignment") or {},
             "text": text,
         }
-        json_path.write_text(json.dumps(meta, ensure_ascii=False))
+        json_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
     else:
         print(f"  [CACHE] Reusing {block_id} ({len(text)} chars)")
-        meta = json.loads(json_path.read_text())
+        meta = json.loads(json_path.read_text(encoding="utf-8"))
 
     if not wav_path.exists():
         run([
@@ -716,7 +716,7 @@ def main() -> None:
 
     if not skip_dsp:
         concat_txt = args.cache_dir / "concat.txt"
-        concat_txt.write_text("\n".join(f"file '{p.resolve()}'" for p in concat_parts))
+        concat_txt.write_text("\n".join(f"file '{p.resolve()}'" for p in concat_parts), encoding="utf-8")
         run([
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-f", "concat", "-safe", "0", "-i", str(concat_txt),
@@ -740,7 +740,11 @@ def main() -> None:
             "-af", f"{eq_chain},loudnorm=I={target_i}:TP={target_tp}:LRA=8:print_format=json",
             "-f", "null", "-",
         ], capture_output=True, text=True)
-        stats = json.loads(re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", m1.stderr, re.S).group(0))
+        m1_json = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", m1.stderr, re.S)
+        if m1.returncode != 0 or not m1_json:
+            print(m1.stderr[-1200:], file=sys.stderr)
+            raise RuntimeError("ffmpeg loudnorm measurement pass failed")
+        stats = json.loads(m1_json.group(0))
         run([
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-i", str(raw_voice),
