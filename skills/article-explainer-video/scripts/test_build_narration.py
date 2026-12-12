@@ -110,6 +110,11 @@ def _hash(text, **kw):
     return hashlib.md5(_sig(text, **kw).encode()).hexdigest()[:12]
 
 
+def _fake_ffmpeg_write_output(cmd):
+    """Stand-in for ffmpeg: create the file named by the command's output path."""
+    Path(cmd[-1]).write_bytes(b"RIFF-fake-wav")
+
+
 def test_synth_block_cache_key_is_content_hash():
     text = "你好。"
     alignment = {
@@ -121,8 +126,10 @@ def test_synth_block_cache_key_is_content_hash():
         cache = Path(d)
         h = _hash(text)
         json_path = cache / f"ch1_{h}.json"
+        mp3_path = cache / f"ch1_{h}.mp3"
         wav_path = cache / f"ch1_{h}.wav"
         json_path.write_text(json.dumps({"alignment": alignment, "text": text}), encoding="utf-8")
+        mp3_path.write_bytes(b"mp3")
         wav_path.write_bytes(b"RIFF")
 
         saved = m._call_elevenlabs_api
@@ -131,6 +138,12 @@ def test_synth_block_cache_key_is_content_hash():
             raise AssertionError("cache hit must not call the ElevenLabs API")
 
         m._call_elevenlabs_api = boom
+        saved_run = m.run
+
+        def no_ffmpeg(cmd):
+            raise AssertionError("cache hit must not re-encode the wav")
+
+        m.run = no_ffmpeg
         try:
             with contextlib.redirect_stdout(io.StringIO()):
                 got_wav, meta = m.synth_block(
@@ -140,6 +153,7 @@ def test_synth_block_cache_key_is_content_hash():
                 )
         finally:
             m._call_elevenlabs_api = saved
+            m.run = saved_run
 
         assert got_wav == wav_path
         assert meta["text"] == text
@@ -156,7 +170,7 @@ def test_synth_block_cache_key_changes_with_voice_settings():
 
     saved_api, saved_run = m._call_elevenlabs_api, m.run
     m._call_elevenlabs_api = fake_api
-    m.run = lambda cmd: None  # pretend ffmpeg converted the mp3 to wav
+    m.run = _fake_ffmpeg_write_output  # pretend ffmpeg converted the mp3 to wav
     try:
         with tempfile.TemporaryDirectory() as d:
             cache = Path(d)
@@ -191,7 +205,7 @@ def test_synth_block_cache_key_includes_previous_text():
 
     saved_api, saved_run = m._call_elevenlabs_api, m.run
     m._call_elevenlabs_api = fake_api
-    m.run = lambda cmd: None  # pretend ffmpeg converted the mp3 to wav
+    m.run = _fake_ffmpeg_write_output  # pretend ffmpeg converted the mp3 to wav
     try:
         with tempfile.TemporaryDirectory() as d:
             common = dict(
@@ -209,6 +223,138 @@ def test_synth_block_cache_key_includes_previous_text():
             assert [c["prev_text"] for c in api_calls] == ["第一章的旧文本", "第一章的新文本"]
     finally:
         m._call_elevenlabs_api, m.run = saved_api, saved_run
+
+
+# --- atomic cache writes ----------------------------------------------------
+
+_TEXT = "你好。"
+_ALIGNMENT = {
+    "characters": list(_TEXT),
+    "character_start_times_seconds": [0.0, 0.5, 1.0],
+    "character_end_times_seconds": [0.5, 1.0, 1.2],
+}
+
+
+def _cache_paths(cache, text=_TEXT):
+    h = _hash(text)
+    return (
+        cache / f"ch1_{h}.json",
+        cache / f"ch1_{h}.mp3",
+        cache / f"ch1_{h}.wav",
+    )
+
+
+def _synth(cache, text=_TEXT):
+    with contextlib.redirect_stdout(io.StringIO()):
+        return m.synth_block(
+            cache_dir=cache, block_id="ch1", text=text, prev_text=None,
+            voice_id="test-voice", model_id="eleven_v4", language_code="zh",
+            output_format="mp3_44100_128", speed=1.05, stability=0.45, similarity=0.78,
+        )
+
+
+def _fresh_mp3_api(calls):
+    def fake_api(**kw):
+        calls.append(kw)
+        return {"audio_base64": base64.b64encode(b"fresh-mp3").decode(), "alignment": _ALIGNMENT}
+
+    return fake_api
+
+
+def _assert_no_part_files(cache):
+    leftovers = sorted(p.name for p in cache.iterdir() if ".part." in p.name)
+    assert leftovers == [], f"temporary .part files left behind: {leftovers}"
+
+
+def test_synth_block_reuses_complete_cache_entry():
+    with tempfile.TemporaryDirectory() as d:
+        cache = Path(d)
+        json_path, mp3_path, wav_path = _cache_paths(cache)
+        json_path.write_text(json.dumps({"alignment": _ALIGNMENT, "text": _TEXT}), encoding="utf-8")
+        mp3_path.write_bytes(b"cached-mp3")
+        wav_path.write_bytes(b"cached-wav")
+
+        saved_api, saved_run = m._call_elevenlabs_api, m.run
+        m._call_elevenlabs_api = _fresh_mp3_api([])
+
+        def no_ffmpeg(cmd):
+            raise AssertionError("cache hit must not run ffmpeg")
+
+        m.run = no_ffmpeg
+        try:
+            got_wav, meta = _synth(cache)
+        finally:
+            m._call_elevenlabs_api, m.run = saved_api, saved_run
+
+        assert got_wav == wav_path
+        assert meta["text"] == _TEXT
+        assert mp3_path.read_bytes() == b"cached-mp3"
+        assert wav_path.read_bytes() == b"cached-wav"
+        _assert_no_part_files(cache)
+
+
+def test_synth_block_resynthesizes_after_interrupted_wav_write():
+    """A killed ffmpeg leaves a zero-length wav; the next run must not trust it."""
+    with tempfile.TemporaryDirectory() as d:
+        cache = Path(d)
+        json_path, mp3_path, wav_path = _cache_paths(cache)
+        json_path.write_text(json.dumps({"alignment": _ALIGNMENT, "text": _TEXT}), encoding="utf-8")
+        mp3_path.write_bytes(b"stale-mp3")
+        wav_path.write_bytes(b"")  # truncated: ffmpeg died mid-encode
+
+        api_calls, run_calls = [], []
+        saved_api, saved_run = m._call_elevenlabs_api, m.run
+        m._call_elevenlabs_api = _fresh_mp3_api(api_calls)
+
+        def fake_ffmpeg(cmd):
+            run_calls.append(list(cmd))
+            _fake_ffmpeg_write_output(cmd)
+
+        m.run = fake_ffmpeg
+        try:
+            got_wav, meta = _synth(cache)
+        finally:
+            m._call_elevenlabs_api, m.run = saved_api, saved_run
+
+        assert len(api_calls) == 1, "truncated wav must be treated as a cache miss"
+        assert len(run_calls) == 1, "the wav must be re-encoded"
+        assert run_calls[0][-1].endswith(".part.wav"), run_calls[0][-1]
+        assert got_wav == wav_path
+        assert mp3_path.read_bytes() == b"fresh-mp3"
+        assert wav_path.stat().st_size > 0
+        assert json.loads(json_path.read_text(encoding="utf-8"))["text"] == _TEXT
+        _assert_no_part_files(cache)
+
+
+def test_synth_block_treats_empty_or_unreadable_artifacts_as_miss():
+    broken = {
+        "empty json": lambda j, p, w: j.write_bytes(b""),
+        "unreadable json": lambda j, p, w: j.write_bytes(b"{not json"),
+        "empty mp3": lambda j, p, w: p.write_bytes(b""),
+        "empty wav": lambda j, p, w: w.write_bytes(b""),
+    }
+    for label, break_it in broken.items():
+        with tempfile.TemporaryDirectory() as d:
+            cache = Path(d)
+            json_path, mp3_path, wav_path = _cache_paths(cache)
+            json_path.write_text(json.dumps({"alignment": _ALIGNMENT, "text": _TEXT}), encoding="utf-8")
+            mp3_path.write_bytes(b"cached-mp3")
+            wav_path.write_bytes(b"cached-wav")
+            break_it(json_path, mp3_path, wav_path)
+
+            api_calls = []
+            saved_api, saved_run = m._call_elevenlabs_api, m.run
+            m._call_elevenlabs_api = _fresh_mp3_api(api_calls)
+            m.run = _fake_ffmpeg_write_output
+            try:
+                _synth(cache)
+            finally:
+                m._call_elevenlabs_api, m.run = saved_api, saved_run
+
+            assert len(api_calls) == 1, f"{label} must be a cache miss"
+            assert mp3_path.stat().st_size > 0
+            assert wav_path.stat().st_size > 0
+            _assert_no_part_files(cache)
 
 
 # --- ffmpeg concat list -----------------------------------------------------
@@ -252,6 +398,7 @@ def _seed_cache(cache: Path, text: str) -> None:
     (cache / f"ch1_{h}.json").write_text(
         json.dumps({"alignment": alignment, "text": text}), encoding="utf-8"
     )
+    (cache / f"ch1_{h}.mp3").write_bytes(b"mp3")
     (cache / f"ch1_{h}.wav").write_bytes(b"RIFF")
 
 
