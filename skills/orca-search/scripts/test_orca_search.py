@@ -257,6 +257,75 @@ def test_close_slot_closes_and_forgets_tab():
         m.close_slot(2, run=fake([]), state=st)  # nothing saved for slot 2: no orca call
 
 
+def test_close_slot_keeps_a_tab_whose_close_failed():
+    """A failed `orca tab close` must not forget the tab: the pid stays in the state, so the next run reuses or closes
+    it instead of leaving a live tab that nothing records (an orphan)."""
+    with tempfile.TemporaryDirectory() as d:
+        st = os.path.join(d, "s.json")
+        open(st, "w").write(json.dumps({"pages": {"1": "p1"}}))
+        run = fake([("tab close", json.dumps({"ok": False, "error": {"code": "tab_not_found"}}))])
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            m.close_slot(1, run=run, state=st)
+        assert "could not close tab p1" in err.getvalue(), err.getvalue()
+        assert json.load(open(st))["pages"] == {"1": "p1"}, "the failed close forgot the tab"
+
+
+def test_count_write_is_atomic_so_a_crash_does_not_reset_the_day():
+    """An interrupted count write (crash, full disk) must leave the old file intact: a half-written count reads as 0,
+    which silently resets the daily cap and loses the captcha stamp."""
+    with tempfile.TemporaryDirectory() as d:
+        c = os.path.join(d, "c")
+        m.write_count(7, True, c)
+        before = m.read_count(c)
+        real_dump = json.dump
+
+        def half(obj, f, **kw):
+            f.write('{"date": "' + m.today() + '", "n": ')
+            f.flush()
+            raise OSError("disk full")
+
+        json.dump = half
+        try:
+            try:
+                m.write_count(8, False, c)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("the injected write failure did not surface")
+        finally:
+            json.dump = real_dump
+        assert m.read_count(c) == before, "a failed write reset the count"
+        assert json.load(open(c))["n"] == 7
+
+
+def test_state_write_is_atomic_so_saved_tabs_survive_a_crash():
+    """page_id's state write must not truncate the file when it fails: otherwise the saved tab ids are lost and the
+    tabs they name are leaked (nothing can reuse or close them)."""
+    with tempfile.TemporaryDirectory() as d:
+        st = os.path.join(d, "s.json")
+        open(st, "w").write(json.dumps({"pages": {"0": "p0"}}))
+        run = fake([("tab create", ok({"browserPageId": "p1"}))])
+        real_dump = json.dump
+
+        def half(obj, f, **kw):
+            f.write("{")
+            f.flush()
+            raise OSError("disk full")
+
+        json.dump = half
+        try:
+            try:
+                m.page_id(run, st, slot=1)
+            except OSError:
+                pass
+            else:
+                raise AssertionError("the injected write failure did not surface")
+        finally:
+            json.dump = real_dump
+        assert json.load(open(st))["pages"] == {"0": "p0"}, "a failed write lost the saved tab"
+
+
 def test_ai_overview_is_read_before_resolve_all_moves_the_tab():
     """--ai --resolve-all: the overview is on the result page, so read it before the links are followed in that tab."""
     page = {"url": "https://www.google.com/search?q=q", "blocked": False,
@@ -393,8 +462,14 @@ class OrcaSearchTests(unittest.TestCase):
     def test_close_slot_closes_and_forgets_tab(self):
         test_close_slot_closes_and_forgets_tab()
 
+    def test_close_slot_keeps_a_tab_whose_close_failed(self):
+        test_close_slot_keeps_a_tab_whose_close_failed()
+
     def test_count_resets_each_day(self):
         test_count_resets_each_day()
+
+    def test_count_write_is_atomic_so_a_crash_does_not_reset_the_day(self):
+        test_count_write_is_atomic_so_a_crash_does_not_reset_the_day()
 
     def test_fallback_search_parses_results_or_hands_over_the_page_text(self):
         test_fallback_search_parses_results_or_hands_over_the_page_text()
@@ -446,6 +521,9 @@ class OrcaSearchTests(unittest.TestCase):
 
     def test_slot_lock_hands_out_different_tabs(self):
         test_slot_lock_hands_out_different_tabs()
+
+    def test_state_write_is_atomic_so_saved_tabs_survive_a_crash(self):
+        test_state_write_is_atomic_so_saved_tabs_survive_a_crash()
 
 
 def main():
