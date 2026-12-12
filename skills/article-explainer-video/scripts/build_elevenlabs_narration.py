@@ -489,6 +489,26 @@ def align_utterance_chunks(
     return spans
 
 
+def _int_at_least(lo: int):
+    """An argparse type: an int >= lo (a zero/negative --fps would divide the timeline into nonsense)."""
+    def parse(text: str) -> int:
+        v = int(text)
+        if v < lo:
+            raise argparse.ArgumentTypeError(f"must be {lo} or more")
+        return v
+    return parse
+
+
+def _float_in_range(lo: float, hi: float):
+    """An argparse type: a float within [lo, hi] inclusive (rejects NaN/inf because they fail the comparison)."""
+    def parse(text: str) -> float:
+        v = float(text)
+        if not (lo <= v <= hi):
+            raise argparse.ArgumentTypeError(f"must be between {lo} and {hi}")
+        return v
+    return parse
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Build ElevenLabs v4 continuous narration & verbatim Remotion timelineData.ts")
     p.add_argument("--script", required=True, type=Path, help="Path to script.json")
@@ -500,10 +520,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--model-id", default="eleven_v4", help="ElevenLabs model ID (default: eleven_v4)")
     p.add_argument("--language-code", default="zh", help="ISO language code (zh, en, ja, ...)")
     p.add_argument("--output-format", default="mp3_44100_128", help="ElevenLabs output format (e.g. mp3_44100_128 or mp3_44100_192)")
-    p.add_argument("--speed", type=float, default=1.05)
-    p.add_argument("--stability", type=float, default=0.45)
-    p.add_argument("--similarity", type=float, default=0.78)
-    p.add_argument("--fps", type=int, default=None, help="Override FPS from script.json (default 30)")
+    p.add_argument("--speed", type=_float_in_range(0.5, 2.0), default=1.05, help="ElevenLabs speed (0.5-2.0, default 1.05)")
+    p.add_argument("--stability", type=_float_in_range(0.0, 1.0), default=0.45, help="ElevenLabs stability (0.0-1.0, default 0.45)")
+    p.add_argument("--similarity", type=_float_in_range(0.0, 1.0), default=0.78, help="ElevenLabs similarity boost (0.0-1.0, default 0.78)")
+    p.add_argument("--fps", type=_int_at_least(1), default=None, help="Override FPS from script.json (integer >= 1, default 30)")
     p.add_argument("--voice-filename", default="explainer-voice.wav")
     p.add_argument("--bgm-filename", default="explainer-bgm-ducked.wav")
     p.add_argument("--no-bgm", action="store_true", help="Master pure voiceover to -14.0 LUFS / -1.4 dBTP without BGM")
