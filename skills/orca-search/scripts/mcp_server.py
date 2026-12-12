@@ -152,8 +152,24 @@ def call_tool(name, args, run=subprocess.run):
     return result("\n".join(x for x in (p.stderr.strip(), hint, p.stdout.strip()) if x), True)
 
 
+def _error(mid, code, message):
+    return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": message}}
+
+
+def _id_to_echo(msg):
+    """The id an error may echo: a string or a number, never a bool; null when there is none."""
+    mid = msg.get("id") if isinstance(msg, dict) else None
+    return mid if isinstance(mid, (str, int)) and not isinstance(mid, bool) else None
+
+
+def _invalid_request(msg):
+    return _error(_id_to_echo(msg), -32600, "invalid request")
+
+
 def handle(msg, run=subprocess.run):
     """The JSON-RPC response for one message, or None for a notification."""
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+        return _invalid_request(msg)  # JSON-RPC 2.0 requires the jsonrpc member to be exactly "2.0"
     mid, method = msg.get("id"), msg.get("method")
     if mid is None or method is None:  # a notification, or a response to a request we never send
         return None
@@ -183,19 +199,25 @@ def serve(stdin=None, stdout=None, run=subprocess.run):
     lock = threading.Lock()
 
     def send(resp):
-        if resp is not None:
-            with lock:
-                # ensure_ascii keeps the line pure ASCII: U+0085/U+2028/U+2029 in page text would otherwise be raw
-                # characters that line-splitting readers (str.splitlines) take for message boundaries.
-                stdout.write(json.dumps(resp).encode() + b"\n")
-                stdout.flush()
+        with lock:
+            # ensure_ascii keeps the line pure ASCII: U+0085/U+2028/U+2029 in page text would otherwise be raw
+            # characters that line-splitting readers (str.splitlines) take for message boundaries.
+            stdout.write(json.dumps(resp).encode() + b"\n")
+            stdout.flush()
+
+    def answer(msg):
+        """The response for one message, or None; never raises for one bad call."""
+        try:
+            return handle(msg, run)
+        except Exception as e:  # never let one call take the server down
+            if isinstance(msg, dict) and msg.get("id") is not None:
+                return _error(msg["id"], -32603, f"internal error: {e}")
+            return None
 
     def work(msg):
-        try:
-            send(handle(msg, run))
-        except Exception as e:  # never let one call take the server down
-            if msg.get("id") is not None:
-                send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32603, "message": f"internal error: {e}"}})
+        resp = answer(msg)
+        if resp is not None:
+            send(resp)
 
     # Tool calls run in threads so that parallel searches use the tab pool; everything else is answered in order.
     with ThreadPoolExecutor(max_workers=4) as pool:
@@ -205,10 +227,19 @@ def serve(stdin=None, stdout=None, run=subprocess.run):
             try:
                 msg = json.loads(line)
             except ValueError:
-                send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+                send(_error(None, -32700, "parse error"))
                 continue
-            if not isinstance(msg, dict):
-                send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}})
+            if isinstance(msg, list):
+                # A batch: one response array, in request order, with notifications (and responses) left out.
+                if not msg:
+                    send(_invalid_request(msg))  # an empty array is a single Invalid Request
+                    continue
+                futures = [pool.submit(answer, x) for x in msg]
+                responses = [r for r in (f.result() for f in futures) if r is not None]
+                if responses:
+                    send(responses)
+            elif not isinstance(msg, dict):
+                send(_invalid_request(msg))
             elif msg.get("method") == "tools/call":
                 pool.submit(work, msg)
             else:

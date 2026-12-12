@@ -112,7 +112,7 @@ def test_failures_carry_the_reason_and_a_fallback():
 def test_serve_speaks_newline_delimited_json_and_survives_bad_input():
     lines = [rpc("initialize", {"protocolVersion": "2025-06-18"}, 0), {"jsonrpc": "2.0", "method": "notifications/initialized"},
              rpc("tools/list", mid=1), rpc("tools/call", {"name": "google_search", "arguments": {"query": "x"}}, 2)]
-    stdin = io.BytesIO(b"\n".join(json.dumps(x).encode() for x in lines) + b"\nnot json\n[1]\n\n")
+    stdin = io.BytesIO(b"\n".join(json.dumps(x).encode() for x in lines) + b"\nnot json\n5\n\n")
     stdout = io.BytesIO()
     stdout.close = lambda: None
     m.serve(stdin, stdout, fake(P("results")))
@@ -150,11 +150,47 @@ def test_responses_stay_one_line_for_unicode_line_separators():
     assert json.loads(raw)["result"]["content"][0]["text"] == text  # the text still round-trips intact
 
 
+def test_a_message_without_jsonrpc_2_0_is_an_invalid_request():
+    """JSON-RPC 2.0 requires the jsonrpc member to be exactly the string "2.0"; otherwise -32600, not a result."""
+    for msg in ({"id": 1, "method": "ping"},
+                {"jsonrpc": "1.0", "id": 2, "method": "ping"},
+                {"jsonrpc": 2.0, "id": 3, "method": "tools/list"},
+                {"jsonrpc": "2.0 ", "id": 4, "method": "tools/call", "params": {"name": "nope"}}):
+        run = fake(P("should not run"))
+        r = m.handle(msg, run)
+        assert r == {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32600, "message": "invalid request"}}, r
+        assert run.calls == [], msg
+    # a bad notification has no id to echo, so the error carries a null id (and is not silently dropped)
+    assert m.handle({"method": "notifications/initialized"}) == {
+        "jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}
+
+
+def test_batch_requests_get_one_response_per_request():
+    """A JSON-RPC batch (one array on one line) gets one response array; notifications are not answered."""
+    batch = [rpc("ping", mid="a"), {"jsonrpc": "2.0", "method": "notifications/initialized"},
+             rpc("tools/call", {"name": "google_search", "arguments": {"query": "x"}}, 2), 5]
+    stdout = io.BytesIO()
+    stdout.close = lambda: None
+    m.serve(io.BytesIO(json.dumps(batch).encode() + b"\n[]\n"), stdout, fake(P("results")))
+    out = [json.loads(x) for x in stdout.getvalue().decode().splitlines()]
+    assert len(out) == 2 and isinstance(out[0], list) and len(out[0]) == 3, out  # notification left out
+    assert [r["id"] for r in out[0]] == ["a", 2, None], out[0]
+    assert out[0][0]["result"] == {} and out[0][1]["result"]["content"][0]["text"] == "results"
+    assert out[0][2]["error"]["code"] == -32600, out[0][2]  # the scalar element is an Invalid Request
+    assert out[1] == {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}}, out[1]
+
+
 class McpServerTests(unittest.TestCase):
     """Exposes each module-level test_* function to unittest discovery (the body calls the function above)."""
 
+    def test_a_message_without_jsonrpc_2_0_is_an_invalid_request(self):
+        test_a_message_without_jsonrpc_2_0_is_an_invalid_request()
+
     def test_bad_arguments_are_tool_errors_and_never_run_anything(self):
         test_bad_arguments_are_tool_errors_and_never_run_anything()
+
+    def test_batch_requests_get_one_response_per_request(self):
+        test_batch_requests_get_one_response_per_request()
 
     def test_call_runs_the_script_isolated_and_returns_stdout(self):
         test_call_runs_the_script_isolated_and_returns_stdout()
