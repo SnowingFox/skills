@@ -26,7 +26,7 @@ Load via `@remotion/google-fonts` with clean CJK fallbacks:
 
 ## 3. Screen Architecture & Safe Areas (`1920×1080` Canvas Rendered at `2880×1620`)
 
-1. **Cold Open (`0` to `COLD_OPEN_END_FRAME`, ~35–55s)**:
+1. **Cold Open (`0` to `COLD_OPEN_END_FRAME`, ~30–50s)**:
    - Fullscreen `1920×1080` warm paper stage (**always draw a full-width `1920px` hill path** —
      never drop a `1094px` split-pane ground into the Cold Open!).
    - 3-beat hook formula:
