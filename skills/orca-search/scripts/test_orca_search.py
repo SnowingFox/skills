@@ -329,6 +329,43 @@ def test_no_daily_cap_unless_one_is_set():
             m.COUNT, m.CAP, m.run_search = saved
 
 
+def test_open_out_of_range_reports_and_keeps_results():
+    """--open 0 or K above the count: the results still print, stderr names K and the count, exit 2; a valid K opens."""
+    saved = m.COUNT, m.CAP, m.run_search, m.open_result
+    with tempfile.TemporaryDirectory() as d:
+        try:
+            m.COUNT, m.CAP = os.path.join(d, "c.count"), 0
+            results = [{"title": f"Result {i}", "source": "e.com", "age": "", "snippet": "",
+                        "url": f"https://e.com/{i}", "link": f"https://e.com/{i}"} for i in (1, 2, 3)]
+            m.run_search = lambda q, *a, **k: {"query": q, "news": False, "when": None, "blocked": False, "ai_overview": None,
+                                               "page": "p0", "page_url": "https://www.google.com/search?q=" + q,
+                                               "results": results}
+            opened = []
+            m.open_result = lambda pid, url, max_chars: (opened.append((pid, url)) or ("https://e.com/2", "article body"))
+
+            def run(k, as_json=False):
+                a = argparse.Namespace(query="x", n=10, news=False, when=None, ai=False, resolve_all=False,
+                                       open=k, json=as_json, max_chars=100)
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = m._search(a)
+                return code, out.getvalue(), err.getvalue()
+
+            for k in (0, 4):  # below and above 1..3
+                code, out, err = run(k)
+                assert code == 2 and "Result 3" in out, (k, code, out)  # the results are still printed
+                assert f"--open {k}" in err and "3 result" in err, (k, err)
+                assert not opened, opened
+            code, out, err = run(0, as_json=True)  # --json keeps the full results too
+            j = json.loads(out)
+            assert code == 2 and len(j["results"]) == 3 and j["opened"] is None and "--open 0" in err, (code, err)
+            code, out, err = run(2)
+            assert code == 0 and opened == [("p0", "https://e.com/2")] and "article body" in out and not err, (code, out, err)
+            assert json.loads(run(2, as_json=True)[1])["opened"]["k"] == 2
+        finally:
+            m.COUNT, m.CAP, m.run_search, m.open_result = saved
+
+
 class OrcaSearchTests(unittest.TestCase):
     """Exposes each module-level test_* function to unittest discovery (the body calls the function above)."""
 
@@ -370,6 +407,9 @@ class OrcaSearchTests(unittest.TestCase):
 
     def test_no_daily_cap_unless_one_is_set(self):
         test_no_daily_cap_unless_one_is_set()
+
+    def test_open_out_of_range_reports_and_keeps_results(self):
+        test_open_out_of_range_reports_and_keeps_results()
 
     def test_orca_error_raises(self):
         test_orca_error_raises()
