@@ -1,4 +1,8 @@
-"""Tests for orca_search.py (no network, no Orca: subprocess is faked). Run: python3 test_orca_search.py"""
+"""Tests for orca_search.py (no network, no Orca: subprocess is faked).
+
+Run directly (``python3 test_orca_search.py``) or through discovery from this directory:
+``python3 -m unittest discover -p "test_*.py"``.
+"""
 import argparse
 import contextlib
 import io
@@ -6,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import orca_search as m  # noqa: E402
@@ -324,8 +329,92 @@ def test_no_daily_cap_unless_one_is_set():
             m.COUNT, m.CAP, m.run_search = saved
 
 
+class OrcaSearchTests(unittest.TestCase):
+    """Exposes each module-level test_* function to unittest discovery (the body calls the function above)."""
+
+    def test_ai_overview_extract(self):
+        test_ai_overview_extract()
+
+    def test_ai_overview_is_read_before_resolve_all_moves_the_tab(self):
+        test_ai_overview_is_read_before_resolve_all_moves_the_tab()
+
+    def test_browser_resolve_clicks_continue_then_lands(self):
+        test_browser_resolve_clicks_continue_then_lands()
+
+    def test_browser_resolve_gives_up(self):
+        test_browser_resolve_gives_up()
+
+    def test_bump_count_adds_under_lock(self):
+        test_bump_count_adds_under_lock()
+
+    def test_captcha_falls_back_to_duckduckgo_and_blocks_nothing(self):
+        test_captcha_falls_back_to_duckduckgo_and_blocks_nothing()
+
+    def test_captcha_time_is_kept_as_information_only(self):
+        test_captcha_time_is_kept_as_information_only()
+
+    def test_close_slot_closes_and_forgets_tab(self):
+        test_close_slot_closes_and_forgets_tab()
+
+    def test_count_resets_each_day(self):
+        test_count_resets_each_day()
+
+    def test_fallback_search_parses_results_or_hands_over_the_page_text(self):
+        test_fallback_search_parses_results_or_hands_over_the_page_text()
+
+    def test_fallback_url(self):
+        test_fallback_url()
+
+    def test_lock_excludes_a_second_holder(self):
+        test_lock_excludes_a_second_holder()
+
+    def test_no_daily_cap_unless_one_is_set(self):
+        test_no_daily_cap_unless_one_is_set()
+
+    def test_orca_error_raises(self):
+        test_orca_error_raises()
+
+    def test_page_id_per_slot_keeps_old_key(self):
+        test_page_id_per_slot_keeps_old_key()
+
+    def test_page_id_reuses_saved_tab_or_creates(self):
+        test_page_id_reuses_saved_tab_or_creates()
+
+    def test_read_refuses_non_http_urls(self):
+        test_read_refuses_non_http_urls()
+
+    def test_rejects_counts_and_chars_that_would_cut_the_wrong_end(self):
+        test_rejects_counts_and_chars_that_would_cut_the_wrong_end()
+
+    def test_resolve_follows_302_and_shorteners(self):
+        test_resolve_follows_302_and_shorteners()
+
+    def test_resolve_keeps_google_link_on_interstitial(self):
+        test_resolve_keeps_google_link_on_interstitial()
+
+    def test_resolve_passes_non_google_links_untouched(self):
+        test_resolve_passes_non_google_links_untouched()
+
+    def test_run_search_marks_blocked_page(self):
+        test_run_search_marks_blocked_page()
+
+    def test_same_query(self):
+        test_same_query()
+
+    def test_search_url(self):
+        test_search_url()
+
+    def test_slot_lock_hands_out_different_tabs(self):
+        test_slot_lock_hands_out_different_tabs()
+
+
+def main():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    status = "PASS" if result.wasSuccessful() else "FAIL"
+    print(f"{status}: {result.testsRun} tests, {len(result.failures)} failures, {len(result.errors)} errors")
+    return 0 if result.wasSuccessful() else 1
+
+
 if __name__ == "__main__":
-    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    for f in fns:
-        f()
-    print(f"all tests passed ({len(fns)})")
+    sys.exit(main())
