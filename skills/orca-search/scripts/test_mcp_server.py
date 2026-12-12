@@ -115,6 +115,32 @@ def test_serve_speaks_newline_delimited_json_and_survives_bad_input():
     assert sorted(x["error"]["code"] for x in out if "error" in x) == [-32700, -32600]
 
 
+def test_non_object_params_are_invalid_params_not_an_internal_error():
+    for method in ("initialize", "tools/list", "tools/call", "ping"):
+        for params in ([1], "x", 7):
+            run = fake(P("should not run"))
+            r = m.handle({"jsonrpc": "2.0", "id": 9, "method": method, "params": params}, run)
+            assert r["error"] == {"code": -32602, "message": "params must be an object"}, (method, params, r)
+            assert r["id"] == 9 and run.calls == [], (method, params, r)
+    # omitted, null and empty positional params still mean "no arguments"
+    for params in ({}, [], None):
+        assert m.handle({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": params})["result"] == {}
+
+
+def test_responses_stay_one_line_for_unicode_line_separators():
+    """Page text can hold U+0085/U+2028/U+2029: they must not split a response for line-splitting readers."""
+    text = "a" + chr(0x2028) + "b" + chr(0x2029) + "c" + chr(0x85) + "d" + chr(0x4E2D)
+    lines = [rpc("tools/call", {"name": "read_page", "arguments": {"url": "https://a.b"}}, 1)]
+    payload = chr(10).join(json.dumps(x) for x in lines) + chr(10)
+    stdin = io.BytesIO(payload.encode())
+    stdout = io.BytesIO()
+    stdout.close = lambda: None
+    m.serve(stdin, stdout, fake(P(text)))
+    raw = stdout.getvalue().decode("utf-8")
+    assert [json.loads(x)["id"] for x in raw.splitlines()] == [1], raw  # splitlines must not cut the message
+    assert json.loads(raw)["result"]["content"][0]["text"] == text  # the text still round-trips intact
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for f in fns:
