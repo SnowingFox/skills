@@ -208,6 +208,54 @@ def _call_elevenlabs_api(
     raise RuntimeError("Exceeded retry attempts calling ElevenLabs API")
 
 
+def _part_path(path: Path) -> Path:
+    """Scratch sibling for `path` that keeps the real suffix (ffmpeg infers the container from it)."""
+    return path.with_name(f"{path.stem}.part{path.suffix}")
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    """Write `data` to a `.part` sibling, then rename it over `path`.
+
+    A killed process can then only ever leave a `.part` file behind, never a half-written
+    artifact at the real name that a later run would mistake for a complete cache entry.
+    """
+    part = _part_path(path)
+    try:
+        with open(part, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(part, path)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+
+
+def _nonempty(path: Path) -> bool:
+    try:
+        return path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _load_cache_entry(json_path: Path, mp3_path: Path, wav_path: Path) -> dict | None:
+    """Return cached metadata when the whole entry is intact, else None (a cache miss).
+
+    An interrupted run can leave a zero-length artifact behind (e.g. ffmpeg killed midway
+    through the wav encode). Trusting such an entry silently shifts every later subtitle
+    cue, so a miss is cheaper than a truncated timeline.
+    """
+    if not (_nonempty(json_path) and _nonempty(mp3_path) and _nonempty(wav_path)):
+        return None
+    try:
+        meta = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict) or "alignment" not in meta:
+        return None
+    return meta
+
+
 def synth_block(
     *,
     cache_dir: Path,
@@ -222,7 +270,11 @@ def synth_block(
     stability: float,
     similarity: float,
 ) -> tuple[Path, dict]:
-    """Synthesize a continuous chapter block with content-hashed caching."""
+    """Synthesize a continuous chapter block with content-hashed caching.
+
+    Every cache artifact (json, mp3, wav) is written to a `.part` sibling and renamed into
+    place only once complete, so a crash mid-write can never poison the next run's cache.
+    """
     sig = f"{model_id}|{voice_id}|{language_code}|{speed}|{stability}|{similarity}|{text}"
     # `previous_text` conditions this block's prosody, so a different stitching context
     # must miss the cache; key it on the same 220-char tail that is actually sent.
@@ -233,7 +285,8 @@ def synth_block(
     mp3_path = cache_dir / f"{block_id}_{h}.mp3"
     wav_path = cache_dir / f"{block_id}_{h}.wav"
 
-    if not json_path.exists():
+    meta = _load_cache_entry(json_path, mp3_path, wav_path)
+    if meta is None:
         print(f"  [API]   Generating {block_id} ({len(text)} chars)...")
         data = _call_elevenlabs_api(
             voice_id=voice_id,
@@ -248,25 +301,31 @@ def synth_block(
         )
         if "audio_base64" not in data:
             raise RuntimeError(f"Unexpected ElevenLabs response for {block_id}: {list(data.keys())}")
-        mp3_path.write_bytes(base64.b64decode(data["audio_base64"]))
         meta = {
             "alignment": data.get("alignment") or data.get("normalized_alignment") or {},
             "normalized_alignment": data.get("normalized_alignment") or {},
             "text": text,
         }
-        json_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        # The json is the entry's completion marker, so it is renamed into place last.
+        _write_atomic(mp3_path, base64.b64decode(data["audio_base64"]))
+        _write_atomic(json_path, json.dumps(meta, ensure_ascii=False).encode("utf-8"))
     else:
         print(f"  [CACHE] Reusing {block_id} ({len(text)} chars)")
-        meta = json.loads(json_path.read_text(encoding="utf-8"))
 
-    if not wav_path.exists():
-        run([
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(mp3_path),
-            "-af", "areverse,silenceremove=start_periods=1:start_silence=0.06:start_threshold=-50dB,areverse",
-            "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
-            str(wav_path),
-        ])
+    if not _nonempty(wav_path):
+        wav_part = _part_path(wav_path)
+        try:
+            run([
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(mp3_path),
+                "-af", "areverse,silenceremove=start_periods=1:start_silence=0.06:start_threshold=-50dB,areverse",
+                "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                str(wav_part),
+            ])
+            os.replace(wav_part, wav_path)
+        except BaseException:
+            wav_part.unlink(missing_ok=True)
+            raise
 
     return wav_path, meta
 
