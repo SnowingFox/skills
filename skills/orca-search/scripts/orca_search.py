@@ -443,7 +443,8 @@ def main(argv=None):
     ap.add_argument("--ai", action="store_true")
     ap.add_argument("--open", type=int, metavar="K")
     ap.add_argument("--resolve-all", action="store_true", help="follow links Google holds back in the browser (slow)")
-    ap.add_argument("--max-chars", type=_int_at_least(0), default=6000)
+    ap.add_argument("--max-chars", type=_int_at_least(0), default=None,
+                    help="page text to print (default: 6000 for a search, 8000 for --read)")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
@@ -451,6 +452,8 @@ def main(argv=None):
         ap.error("give a query or --read URL")
     if a.read and not re.match(r"https?://", a.read, re.I):
         ap.error("--read takes an http(s) URL")
+    if a.max_chars is None:  # the two documented defaults: a whole page read wants more text than result snippets
+        a.max_chars = 8000 if a.read else 6000
     try:
         with SlotLock() as lk:
             try:

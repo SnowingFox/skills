@@ -374,6 +374,37 @@ def test_read_refuses_non_http_urls():
             raise AssertionError(f"accepted {u}")
 
 
+def test_max_chars_defaults_to_6000_for_search_and_8000_for_read():
+    """--max-chars defaults to 6000 for a search and 8000 for --read (see the docstring and SKILL.md); an explicit
+    --max-chars wins in both modes."""
+    saved = m._search, m._read, m.SlotLock, m.close_slot
+    seen = []
+
+    class FakeSlot:
+        slot = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    try:
+        m.SlotLock = FakeSlot
+        m.close_slot = lambda slot, *a, **k: None
+        m._search = lambda a, slot=0: (seen.append(("search", a.max_chars)) or 0)
+        m._read = lambda a, slot: (seen.append(("read", a.max_chars)) or 0)
+        for argv, want in ((["q"], ("search", 6000)),
+                           (["--read", "https://e.com"], ("read", 8000)),
+                           (["--max-chars", "123", "q"], ("search", 123)),
+                           (["--read", "https://e.com", "--max-chars", "123"], ("read", 123))):
+            assert m.main(argv) == 0, argv
+            assert seen.pop() == want, (argv, seen)
+        assert not seen, seen
+    finally:
+        m._search, m._read, m.SlotLock, m.close_slot = saved
+
+
 def test_no_daily_cap_unless_one_is_set():
     """Searches are unlimited by default; ORCA_SEARCH_DAILY_CAP > 0 refuses past that count; an earlier captcha refuses nothing."""
     saved = m.COUNT, m.CAP, m.run_search
@@ -479,6 +510,9 @@ class OrcaSearchTests(unittest.TestCase):
 
     def test_lock_excludes_a_second_holder(self):
         test_lock_excludes_a_second_holder()
+
+    def test_max_chars_defaults_to_6000_for_search_and_8000_for_read(self):
+        test_max_chars_defaults_to_6000_for_search_and_8000_for_read()
 
     def test_no_daily_cap_unless_one_is_set(self):
         test_no_daily_cap_unless_one_is_set()
