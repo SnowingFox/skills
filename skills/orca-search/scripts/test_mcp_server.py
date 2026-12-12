@@ -1,9 +1,14 @@
-"""Tests for mcp_server.py (no network, no Orca: subprocess is faked). Run: python3 test_mcp_server.py"""
+"""Tests for mcp_server.py (no network, no Orca: subprocess is faked).
+
+Run directly (``python3 test_mcp_server.py``) or through discovery from this directory:
+``python3 -m unittest discover -p "test_*.py"``.
+"""
 import io
 import json
 import os
 import subprocess
 import sys
+import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mcp_server as m  # noqa: E402
@@ -59,13 +64,17 @@ def test_search_argv():
 def test_search_argv_reaches_the_cli_parser_as_a_query():
     """A query that looks like an option must stay a query once orca_search parses it."""
     import orca_search as o
+    saved = o._search, o._read, o.close_slot, o.SlotLock
     seen = {}
     o._search = lambda a, slot=0: seen.update(query=a.query, read=a.read, n=a.n) or 0
     o._read = lambda a, slot: seen.update(read_called=True) or 0
     o.close_slot = lambda slot: None
     o.SlotLock = lambda: type("L", (), {"slot": 0, "__enter__": lambda s: s, "__exit__": lambda s, *e: None})()
-    assert o.main(m.build_argv("google_search", {"query": "--read http://x", "num_results": 3})) == 0
-    assert seen == {"query": "--read http://x", "read": None, "n": 3}, seen
+    try:
+        assert o.main(m.build_argv("google_search", {"query": "--read http://x", "num_results": 3})) == 0
+        assert seen == {"query": "--read http://x", "read": None, "n": 3}, seen
+    finally:
+        o._search, o._read, o.close_slot, o.SlotLock = saved
 
 
 def test_bad_arguments_are_tool_errors_and_never_run_anything():
@@ -141,8 +150,50 @@ def test_responses_stay_one_line_for_unicode_line_separators():
     assert json.loads(raw)["result"]["content"][0]["text"] == text  # the text still round-trips intact
 
 
+class McpServerTests(unittest.TestCase):
+    """Exposes each module-level test_* function to unittest discovery (the body calls the function above)."""
+
+    def test_bad_arguments_are_tool_errors_and_never_run_anything(self):
+        test_bad_arguments_are_tool_errors_and_never_run_anything()
+
+    def test_call_runs_the_script_isolated_and_returns_stdout(self):
+        test_call_runs_the_script_isolated_and_returns_stdout()
+
+    def test_failures_carry_the_reason_and_a_fallback(self):
+        test_failures_carry_the_reason_and_a_fallback()
+
+    def test_initialize_echoes_a_known_version_and_carries_instructions(self):
+        test_initialize_echoes_a_known_version_and_carries_instructions()
+
+    def test_non_object_params_are_invalid_params_not_an_internal_error(self):
+        test_non_object_params_are_invalid_params_not_an_internal_error()
+
+    def test_notifications_get_no_response(self):
+        test_notifications_get_no_response()
+
+    def test_responses_stay_one_line_for_unicode_line_separators(self):
+        test_responses_stay_one_line_for_unicode_line_separators()
+
+    def test_search_argv(self):
+        test_search_argv()
+
+    def test_search_argv_reaches_the_cli_parser_as_a_query(self):
+        test_search_argv_reaches_the_cli_parser_as_a_query()
+
+    def test_serve_speaks_newline_delimited_json_and_survives_bad_input(self):
+        test_serve_speaks_newline_delimited_json_and_survives_bad_input()
+
+    def test_tools_list_and_unknown_method(self):
+        test_tools_list_and_unknown_method()
+
+
+def main():
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    status = "PASS" if result.wasSuccessful() else "FAIL"
+    print(f"{status}: {result.testsRun} tests, {len(result.failures)} failures, {len(result.errors)} errors")
+    return 0 if result.wasSuccessful() else 1
+
+
 if __name__ == "__main__":
-    fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
-    for f in fns:
-        f()
-    print(f"all tests passed ({len(fns)})")
+    sys.exit(main())

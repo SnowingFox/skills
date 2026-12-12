@@ -53,11 +53,14 @@ Search and browse the web through Orca's browser first (skill `orca-search`: the
 running. Read articles with WebFetch; use `read_page` or the tab for pages WebFetch cannot load.
 ```
 
-Tests (no network, no Orca):
+Tests (no network, no Orca), via unittest discovery:
 
 ```sh
-python3 skills/orca-search/scripts/test_orca_search.py && python3 skills/orca-search/scripts/test_mcp_server.py
+cd skills/orca-search/scripts && python3 -m unittest discover -p "test_*.py"
 ```
+
+Each suite also runs on its own: `python3 skills/orca-search/scripts/test_orca_search.py` and
+`python3 skills/orca-search/scripts/test_mcp_server.py`.
 
 ## article-explainer-video
 
