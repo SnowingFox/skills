@@ -82,7 +82,7 @@ python3 -I scripts/orca_search.py --read "<url>" [--max-chars 8000]      # any p
 | Exit code | Meaning | What to do |
 |---|---|---|
 | 0 | results (Google, or DuckDuckGo after a captcha) | |
-| 2 | the Orca CLI failed | check `orca status --json`; if Orca is not running use WebSearch |
+| 2 | a bad argument (an out-of-range `--open K` still prints the results), or the Orca CLI failed | fix the argument; if the CLI failed, check `orca status --json` and use WebSearch when Orca is not running |
 | 3 | captcha and the DuckDuckGo fallback gave nothing | browse directly with another engine |
 | 4 | the page loaded but nothing was parsed | rephrase, or open the page yourself and read it |
 
