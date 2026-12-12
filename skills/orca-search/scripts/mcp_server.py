@@ -160,7 +160,11 @@ def handle(msg, run=subprocess.run):
 
     def ok(result):
         return {"jsonrpc": "2.0", "id": mid, "result": result}
-    params = msg.get("params") or {}
+    params = msg.get("params")
+    if not params:  # omitted, null or [] (positional params for a method that takes none)
+        params = {}
+    elif not isinstance(params, dict):
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "params must be an object"}}
     if method == "initialize":
         asked = params.get("protocolVersion")
         return ok({"protocolVersion": asked if asked in VERSIONS else VERSIONS[0],
@@ -181,7 +185,9 @@ def serve(stdin=None, stdout=None, run=subprocess.run):
     def send(resp):
         if resp is not None:
             with lock:
-                stdout.write(json.dumps(resp, ensure_ascii=False).encode() + b"\n")
+                # ensure_ascii keeps the line pure ASCII: U+0085/U+2028/U+2029 in page text would otherwise be raw
+                # characters that line-splitting readers (str.splitlines) take for message boundaries.
+                stdout.write(json.dumps(resp).encode() + b"\n")
                 stdout.flush()
 
     def work(msg):
