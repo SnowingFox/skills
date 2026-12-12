@@ -65,8 +65,8 @@ Requirements: Node.js + Remotion 4, `ffmpeg`/`ffprobe`, Python 3.10+, and either
 
 Workflow and bundled tooling:
 - **V3 Editorial dual-pane design**: fullscreen Cold Open transitioning into a warm `#EBE6DA` editorial mat with a `48px` top chapter progress bar (dedicated `6px` bottom mascot rail so titles are never covered) over a `57% / 43%` split stage — progressive Disney-inspired physical cartoon acting on the left (`CartoonProps`: `FlyingLetter`, `MailboxPost`, `WoodenPoleGauge`, `BalanceScale`, `TornPaper`, `PinnedBoard`, `RingingClock`, auto-width zero-overflow signs), and a **Pop-Out & Zoom** spotlight reader (`scale 1.044` elevated `#FFFDF9` active card, `0.22` inactive fade) on the right, rendered at **2.5K Retina (`2880×1620`, PNG + CRF 14)**.
-- **`scripts/build_elevenlabs_narration.py`**: synthesizes continuous chapter-level blocks via ElevenLabs `eleven_v4` (local CLI or direct HTTPS Bearer/API key with automatic 429 retry + `--previous-text` + MD5 cache), slices **100% verbatim millisecond-synced subtitles** straight from character timestamps, supports `--no-bgm` pure voiceover (`-14.0 LUFS / -1.4 dBTP`) or sidechain-ducked BGM, and emits typed `timelineData.ts`.
-- **`scripts/audit_timeline.py`**: validates chapter/beat/subtitle monotonicity, verifies every `articleBlockId` against `articleData.ts`, and checks rendered MP4 streams and EBU R128 loudness before delivery.
+- **`skills/article-explainer-video/scripts/build_elevenlabs_narration.py`**: synthesizes continuous chapter-level blocks via ElevenLabs `eleven_v4` (local CLI or direct HTTPS Bearer/API key with automatic 429 retry + `--previous-text` + MD5 cache), slices **100% verbatim millisecond-synced subtitles** straight from character timestamps, supports `--no-bgm` pure voiceover (`-14.0 LUFS / -1.4 dBTP`) or sidechain-ducked BGM, and emits typed `timelineData.ts`.
+- **`skills/article-explainer-video/scripts/audit_timeline.py`**: validates chapter/beat/subtitle monotonicity, verifies every `articleBlockId` against `articleData.ts`, and checks rendered MP4 streams and EBU R128 loudness before delivery.
 
 ## License
 
