@@ -180,6 +180,59 @@ def test_synth_block_cache_key_changes_with_voice_settings():
         m._call_elevenlabs_api, m.run = saved_api, saved_run
 
 
+def test_synth_block_cache_key_includes_previous_text():
+    """A block's audio is conditioned on the previous block's text, so changing it must miss."""
+    text = "第二章。"
+    api_calls = []
+
+    def fake_api(**kw):
+        api_calls.append(kw)
+        return {"audio_base64": base64.b64encode(b"mp3-bytes").decode(), "alignment": {}}
+
+    saved_api, saved_run = m._call_elevenlabs_api, m.run
+    m._call_elevenlabs_api = fake_api
+    m.run = lambda cmd: None  # pretend ffmpeg converted the mp3 to wav
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            common = dict(
+                cache_dir=Path(d), block_id="ch2", text=text,
+                voice_id="test-voice", model_id="eleven_v4", language_code="zh",
+                output_format="mp3_44100_128", speed=1.05, stability=0.45, similarity=0.78,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                w_old, _ = m.synth_block(prev_text="第一章的旧文本", **common)
+                w_new, _ = m.synth_block(prev_text="第一章的新文本", **common)
+                w_same, _ = m.synth_block(prev_text="第一章的新文本", **common)
+            assert w_old != w_new, "changed previous_text must invalidate the cache"
+            assert w_same == w_new, "unchanged previous_text must still hit the cache"
+            assert len(api_calls) == 2
+            assert [c["prev_text"] for c in api_calls] == ["第一章的旧文本", "第一章的新文本"]
+    finally:
+        m._call_elevenlabs_api, m.run = saved_api, saved_run
+
+
+# --- ffmpeg concat list -----------------------------------------------------
+
+def test_concat_file_line_escapes_apostrophes():
+    assert m.concat_file_line(Path("/tmp/o'brien cache/ch1.wav")) == "file '/tmp/o'\\''brien cache/ch1.wav'"
+
+
+def test_concat_file_line_leaves_spaces_unicode_and_backslashes_alone():
+    assert m.concat_file_line(Path("/tmp/中文 空格.wav")) == "file '/tmp/中文 空格.wav'"
+    # Backslashes are literal inside ffmpeg's quoted runs; escaping them would corrupt the path.
+    assert m.concat_file_line(Path("/tmp/a\\b.wav")) == "file '/tmp/a\\b.wav'"
+
+
+def test_main_writes_escaped_concat_paths_for_awkward_cache_dirs():
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        _run_main(tmp, _loudnorm_json(), cache_dirname="o'brien cache")
+        concat = (tmp / "o'brien cache" / "concat.txt").read_text(encoding="utf-8")
+    assert "o'\\''brien cache" in concat
+    assert "file '/" in concat
+    assert all(line.startswith("file '") and line.endswith("'") for line in concat.splitlines())
+
+
 # --- main(): loudnorm JSON parsing -----------------------------------------
 
 def _loudnorm_json(i="-14.1", tp="-1.6", lra="7.0"):
@@ -202,9 +255,9 @@ def _seed_cache(cache: Path, text: str) -> None:
     (cache / f"ch1_{h}.wav").write_bytes(b"RIFF")
 
 
-def _run_main(tmp: Path, loud_stderr: str, loud_code: int = 0):
+def _run_main(tmp: Path, loud_stderr: str, loud_code: int = 0, cache_dirname: str = "cache"):
     text = "你好。"
-    cache = tmp / "cache"
+    cache = tmp / cache_dirname
     cache.mkdir()
     _seed_cache(cache, text)
 
