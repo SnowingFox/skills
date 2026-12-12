@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Scripts, manifests, and docs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Byte-compile every skills/**/scripts/*.py
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -d '' files < <(find skills -type f -path '*/scripts/*.py' -print0 | sort -z)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No skill scripts found under skills/**/scripts/*.py" >&2
+            exit 1
+          fi
+          printf 'Compiling %d file(s)\n' "${#files[@]}"
+          python3 -m py_compile "${files[@]}"
+
+      - name: Run orca_search tests
+        run: python3 skills/orca-search/scripts/test_orca_search.py
+
+      - name: Run MCP server tests
+        run: python3 skills/orca-search/scripts/test_mcp_server.py
+
+      - name: Validate plugin and marketplace manifests
+        shell: bash
+        run: |
+          set -euo pipefail
+          for manifest in .claude-plugin/plugin.json .claude-plugin/marketplace.json; do
+            python3 -m json.tool "$manifest" > /dev/null
+            echo "OK: $manifest"
+          done
+
+      - name: Check relative markdown link targets
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+          from urllib.parse import unquote, urlsplit
+
+          root = pathlib.Path(".").resolve()
+          files = [root / "README.md", *sorted((root / "skills").rglob("*.md"))]
+
+          inline = re.compile(r"!?\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+[\"'][^\"']*[\"'])?\s*\)")
+          reference = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s+[\"'].*[\"'])?\s*$", re.MULTILINE)
+          skipped = ("http:", "https:", "mailto:", "tel:", "data:")
+
+          checked = 0
+          missing = []
+          for doc in files:
+              text = doc.read_text(encoding="utf-8")
+              targets = [m.group(1) for m in inline.finditer(text)]
+              targets += [m.group(1) for m in reference.finditer(text)]
+              for raw in targets:
+                  target = raw.strip()
+                  if not target:
+                      continue
+                  if target.startswith(skipped) or target.startswith("//") or target.startswith("#"):
+                      continue
+                  path = unquote(urlsplit(target).path)
+                  if not path:
+                      continue
+                  resolved = (doc.parent / path).resolve()
+                  checked += 1
+                  if not resolved.exists():
+                      missing.append(f"{doc.relative_to(root)}: {target}")
+
+          print(f"Checked {checked} relative link target(s) in {len(files)} file(s)")
+          if missing:
+              print("Missing link targets:", file=sys.stderr)
+              for item in missing:
+                  print(f"  {item}", file=sys.stderr)
+              sys.exit(1)
+          print("All relative link targets exist")
+          PY
