@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 .DS_Store
+
+# Local generated caches (e.g. build_elevenlabs_narration.py --cache-dir default)
+.cache/
