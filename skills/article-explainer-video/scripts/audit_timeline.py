@@ -23,10 +23,14 @@ from pathlib import Path
 
 
 def extract_ts_array(ts_text: str, export_name: str) -> list[dict]:
-    m = re.search(rf"export const {export_name}\s*:[^=]+=\s*(\[[\s\S]*?\]);", ts_text)
+    # Locate the start of the array, then let the JSON decoder find its true end.
+    # A regex up to the first `];` truncates valid JSON when a string literal
+    # (e.g. a subtitle or beat title) itself contains `];`.
+    m = re.search(rf"export const {export_name}\s*:[^=]+=\s*", ts_text)
     if not m:
         raise ValueError(f"Could not locate `export const {export_name}` array in timeline file")
-    return json.loads(m.group(1))
+    value, _ = json.JSONDecoder().raw_decode(ts_text, m.end())
+    return value
 
 
 def extract_article_ids(article_text: str) -> set[str]:

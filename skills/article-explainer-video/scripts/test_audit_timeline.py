@@ -58,6 +58,32 @@ def test_extract_ts_array_happy_path():
     assert m.extract_ts_array(src, "SUBTITLES")[0]["text"] == "你好"
 
 
+def test_extract_ts_array_subtitle_text_containing_bracket_semicolon():
+    text = "x = [1, 2];"
+    src = timeline_text(
+        [{"id": "ch1", "startFrame": 0, "endFrame": 30, "startSec": 0.0, "endSec": 1.0}],
+        [{"id": "b1", "startFrame": 0, "endFrame": 30, "startSec": 0.0, "endSec": 1.0, "articleBlockId": "a1"}],
+        [{"id": "s1", "text": text, "startFrame": 0, "endFrame": 30, "startSec": 0.0, "endSec": 1.0}],
+    )
+    assert m.extract_ts_array(src, "SUBTITLES") == [
+        {"id": "s1", "text": text, "startFrame": 0, "endFrame": 30, "startSec": 0.0, "endSec": 1.0}
+    ]
+    # Other exports in the same file must still parse after a `];` inside SUBTITLES.
+    assert len(m.extract_ts_array(src, "CHAPTERS")) == 1
+
+
+def test_extract_ts_array_beat_title_containing_bracket_semicolon():
+    title = "loop over items[0]; then stop"
+    src = timeline_text(
+        [{"id": "ch1", "startFrame": 0, "endFrame": 30, "startSec": 0.0, "endSec": 1.0}],
+        [{"id": "b1", "title": title, "startFrame": 0, "endFrame": 30, "startSec": 0.0,
+          "endSec": 1.0, "articleBlockId": "a1"}],
+        [{"id": "s1", "text": "你好", "startFrame": 0, "endFrame": 30, "startSec": 0.0, "endSec": 1.0}],
+    )
+    assert m.extract_ts_array(src, "BEATS")[0]["title"] == title
+    assert len(m.extract_ts_array(src, "SUBTITLES")) == 1
+
+
 def test_extract_ts_array_missing_export_raises():
     try:
         m.extract_ts_array("export const OTHER = [];", "CHAPTERS")
